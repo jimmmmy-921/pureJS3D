@@ -20,6 +20,14 @@
     );
     body.position.y = 0.6 + size / 2;
     body.rotation.y = Math.PI / 6;
+    body.userData.pureJS3DPartId = 'body';
+    body.userData.pureJS3DParameterBindings = {
+      'position.y': ['size'],
+      'geometry.width': ['size'],
+      'geometry.height': ['size'],
+      'geometry.depth': ['size'],
+      'material.color': ['color']
+    };
     group.add(body);
 
     const base = new THREE.Mesh(
@@ -27,6 +35,8 @@
       new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.7 })
     );
     base.position.y = 0.15;
+    base.userData.pureJS3DPartId = 'base';
+    base.userData.pureJS3DParameterBindings = {};
     group.add(base);
 
     return group;
