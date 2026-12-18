@@ -157,10 +157,10 @@
         background: #0f172a;
         font: inherit;
       }
+      #parameters input:disabled, #origin-form input:disabled { background: #334155; }
       #parameters input[type="color"] { padding: 2px; cursor: pointer; }
       #parameters input[type="checkbox"] { width: 18px; height: 18px; padding: 0; }
       #parameters p { color: #94a3b8; }
-      #part-notice { color: #fbbf24 !important; }
       #texture-preview { width: 100%; max-height: 120px; object-fit: contain; background: #0f172a; }
       #texture-status { margin: 6px 0; overflow-wrap: anywhere; }
       .animation-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
@@ -237,10 +237,9 @@
           <button id="animation-tab" type="button" role="tab" aria-selected="false" aria-controls="animation-fields" tabindex="-1">动画</button>
         </div>
         <div class="drawer-content">
-          <p id="part-notice" hidden></p>
           <div id="basic-info" role="tabpanel" aria-labelledby="basic-tab" tabindex="0">
             <section class="transform-group">
-              <h3>位置（相对父级）</h3>
+              <h3>位置</h3>
               <div class="transform-values">
                 <div><span>X</span><input type="number" step="any" required aria-label="位置 X" data-transform-value="position.x"></div>
                 <div><span>Y</span><input type="number" step="any" required aria-label="位置 Y" data-transform-value="position.y"></div>
@@ -248,7 +247,7 @@
               </div>
             </section>
             <section class="transform-group">
-              <h3>旋转（°，相对父级）</h3>
+              <h3>旋转</h3>
               <div class="transform-values">
                 <div><span>X</span><input type="number" step="any" required aria-label="旋转（°） X" data-transform-value="rotation.x"></div>
                 <div><span>Y</span><input type="number" step="any" required aria-label="旋转（°） Y" data-transform-value="rotation.y"></div>
@@ -271,6 +270,10 @@
               <div class="animation-actions">
                 <button type="button" id="texture-upload">上传贴图</button>
                 <button type="button" id="texture-remove">移除本级贴图</button>
+              </div>
+              <div id="box-face-textures" hidden>
+                <h4>长方体六面贴图</h4>
+                <div id="box-face-fields"></div>
               </div>
             </section>
             <button type="button" id="edit-origin">修改原点</button>
@@ -355,7 +358,6 @@
       const parameterTitle = document.querySelector('#parameter-title');
       const geometryFields = document.querySelector('#geometry-fields');
       const customFields = document.querySelector('#custom-fields');
-      const partNotice = document.querySelector('#part-notice');
       const animationList = document.querySelector('#animation-list');
       const animationForm = document.querySelector('#animation-form');
       const animationName = document.querySelector('#animation-name');
@@ -379,11 +381,9 @@
       const originViewport = document.querySelector('#origin-preview');
       const originInputs = ['x', 'y', 'z'].map((axis) => document.querySelector(`#origin-${axis}`));
       const originError = document.querySelector('#origin-error');
-      const instances = [];
       const modelRoots = [];
       const selectedObjects = new Set();
       let selectedObject = null;
-      let selectedInstance = null;
       let originEditor = null;
       let originTarget = null;
       let parametersOpen = true;
@@ -427,18 +427,12 @@
         if (!window.PureJS3DAnimations || typeof installPureJS3DAnimations !== 'function') {
           throw new Error('缺少本地动画播放器，请确认 animation-runtime.js 文件存在。');
         }
-        if (!window.PureJS3DGroups?.changeGeometry || typeof installPureJS3DGroups !== 'function') {
+        if (!window.PureJS3DGroups?.hasTransformExpressions || typeof installPureJS3DGroups !== 'function') {
           throw new Error('缺少模型组参数运行时，请确认 group-runtime.js 文件存在。');
         }
         const { THREE, OrbitControls, TransformControls } = window.ThreeEditorVendor;
         window.THREE = THREE;
         window.Models = {};
-        // Older model scripts use the same registry through window.Elements.
-        Object.defineProperty(window, 'Elements', {
-          configurable: true,
-          get: () => window.Models,
-          set: (registry) => { window.Models = registry; }
-        });
 
         const scene = new THREE.Scene();
         scene.background = new THREE.Color(0x111827);
@@ -448,6 +442,57 @@
         const renderer = new THREE.WebGLRenderer({ antialias: true });
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
         viewport.append(renderer.domElement);
+
+        const previewMaterials = new WeakMap();
+        function previewMaterial(material) {
+          const cached = previewMaterials.get(material);
+          if (cached) {
+            cached.preview.copy(material);
+            cached.preview.side = THREE.DoubleSide;
+            if (cached.version !== material.version) {
+              cached.version = material.version;
+              cached.preview.needsUpdate = true;
+            }
+            return cached.preview;
+          }
+          const preview = material.clone();
+          preview.side = THREE.DoubleSide;
+          preview.onBeforeCompile = (shader, targetRenderer) => {
+            material.onBeforeCompile.call(material, shader, targetRenderer);
+            const main = /\bvoid\s+main\s*\(\s*(?:void)?\s*\)\s*\{/;
+            if (!main.test(shader.fragmentShader)) throw new Error('材质片元着色器缺少 main 函数。');
+            const output = material.glslVersion === THREE.GLSL3
+              ? shader.fragmentShader.match(/\bout\s+(?:(?:lowp|mediump|highp)\s+)?vec4\s+(\w+)\s*;/)?.[1]
+              : 'gl_FragColor';
+            if (!output) throw new Error('无法识别材质片元着色器的颜色输出。');
+            shader.fragmentShader = shader.fragmentShader.replace(main, 'void pureJS3DMaterialMain() {') +
+              `\nvoid main() { pureJS3DMaterialMain(); if (!gl_FrontFacing) ${output}.rgb *= 0.5; }\n`;
+          };
+          preview.customProgramCacheKey = () => `pureJS3D-backface:${material.customProgramCacheKey()}`;
+          const dispose = () => {
+            material.removeEventListener('dispose', dispose);
+            previewMaterials.delete(material);
+            preview.dispose();
+          };
+          material.addEventListener('dispose', dispose);
+          previewMaterials.set(material, { preview, version: material.version });
+          return preview;
+        }
+
+        function withPreviewMaterials(roots, action) {
+          const originals = new Map();
+          try {
+            for (const root of roots) root.traverse((object) => {
+              if (!object.isMesh || originals.has(object)) return;
+              originals.set(object, object.material);
+              object.material = Array.isArray(object.material)
+                ? object.material.map(previewMaterial) : previewMaterial(object.material);
+            });
+            return action();
+          } finally {
+            for (const [object, material] of originals) object.material = material;
+          }
+        }
 
         const transform = new TransformControls(camera, renderer.domElement);
         transform.setSpace('local');
@@ -654,10 +699,11 @@
           }
           updateBasicInfo();
           for (const helper of selectionHelpers.values()) helper.update();
-          renderer.render(scene, camera);
+          withPreviewMaterials(modelRoots, () => renderer.render(scene, camera));
           if (originDialog.open && originEditor) {
             originEditor.controls.update();
-            originEditor.renderer.render(originEditor.scene, originEditor.camera);
+            withPreviewMaterials(originEditor.previewObject ? [originEditor.previewObject] : [], () =>
+              originEditor.renderer.render(originEditor.scene, originEditor.camera));
           }
         });
 
@@ -668,9 +714,7 @@
         const undoStack = [];
         const redoStack = [];
         const historyLimit = 50;
-        const sessionKey = 'pureJS3D.session.v1';
-        const modelScripts = [];
-        const registryScripts = new WeakMap();
+        const sessionKey = 'pureJS3D.session.v2';
         let sessionBlocked = false;
         let sessionRestoring = true;
 
@@ -681,6 +725,7 @@
             const baseline = keepPreview && animationPreview?.getBaseline(object);
             nodes.push({
               object, children: [...object.children], geometry: object.geometry, material: object.material, texture: object.userData.pureJS3DTexture,
+              faceTextures: object.userData.pureJS3DBoxFaceTextures?.slice(),
               position: (baseline?.position ?? object.position).clone(),
               quaternion: (baseline?.quaternion ?? object.quaternion).clone(),
               scale: (baseline?.scale ?? object.scale).clone(),
@@ -689,18 +734,11 @@
                 ? undefined : window.PureJS3DAnimations.validate(object.userData.pureJS3DAnimations),
               origin: object.userData.pureJS3DOrigin === undefined
                 ? undefined : [...object.userData.pureJS3DOrigin],
-              partEdits: object.userData.pureJS3DPartEdits === undefined
-                ? undefined : JSON.parse(JSON.stringify(object.userData.pureJS3DPartEdits)),
               groupParams: object.userData.pureJS3DParameters === undefined
                 ? undefined : JSON.parse(JSON.stringify(object.userData.pureJS3DParameters))
             });
           });
-          return {
-            roots: [...modelRoots], nodes, selected: [...selectedObjects],
-            models: instances.map((instance) => ({
-              instance, object: instance.object3D, params: { ...instance.params }
-            }))
-          };
+          return { roots: [...modelRoots], nodes, selected: [...selectedObjects] };
         }
 
         function restoreHistory(snapshot) {
@@ -721,21 +759,15 @@
             if (state.material !== undefined) object.material = state.material;
             if (state.texture === undefined) delete object.userData.pureJS3DTexture;
             else object.userData.pureJS3DTexture = state.texture;
+            if (state.faceTextures === undefined) delete object.userData.pureJS3DBoxFaceTextures;
+            else object.userData.pureJS3DBoxFaceTextures = state.faceTextures.slice();
             if (state.animations === undefined) delete object.userData.pureJS3DAnimations;
             else object.userData.pureJS3DAnimations = window.PureJS3DAnimations.validate(state.animations);
             if (state.origin === undefined) delete object.userData.pureJS3DOrigin;
             else object.userData.pureJS3DOrigin = [...state.origin];
-            if (state.partEdits === undefined) delete object.userData.pureJS3DPartEdits;
-            else object.userData.pureJS3DPartEdits = JSON.parse(JSON.stringify(state.partEdits));
             if (state.groupParams === undefined) delete object.userData.pureJS3DParameters;
             else object.userData.pureJS3DParameters = JSON.parse(JSON.stringify(state.groupParams));
           }
-          instances.splice(0, instances.length, ...snapshot.models.map((state) => {
-            state.instance.object3D = state.object;
-            state.instance.position = state.object.position;
-            state.instance.params = { ...state.params };
-            return state.instance;
-          }));
           modelRoots.splice(0, modelRoots.length, ...snapshot.roots);
           for (const root of modelRoots) scene.add(root);
           scene.updateMatrixWorld(true);
@@ -814,17 +846,8 @@
           parametersToggle.textContent = visible ? '›' : '‹';
         }
 
-        function parameterName(modelFunctionName) {
-          const suffix = modelFunctionName.slice('create'.length);
-          return suffix.charAt(0).toLowerCase() + suffix.slice(1) + 'Params';
-        }
-
-        function templateName(modelFunctionName) {
-          return parameterName(modelFunctionName).replace(/Params$/, 'Template');
-        }
-
-        const { readOrigin, setModelOrigin, applyPartTransformEdits, applyPartOverrides,
-          textureOwner, setTexture, applyTextures, baseMaterial } = window.PureJS3DGroups;
+        const { readOrigin, setModelOrigin, hasTransformExpressions,
+          textureOwner, setTexture, setBoxFaceTexture, applyTextures, baseMaterial } = window.PureJS3DGroups;
 
         function showOriginError(message = '') {
           originError.textContent = message;
@@ -988,101 +1011,16 @@
           controls.enabled = true;
         });
 
-        function readParameterSchema(modelFunctionName, registry = window.Models) {
-          const key = parameterName(modelFunctionName);
-          const schema = registry[key];
-          if (schema === undefined) return {};
-          if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
-            throw new Error(`${key} 必须是参数描述对象。`);
-          }
-          const result = {};
-          for (const [name, descriptor] of Object.entries(schema)) {
-            if (!descriptor || typeof descriptor !== 'object' || !['number', 'color'].includes(descriptor.type)) {
-              throw new Error(`${key}.${name} 的类型必须为 number 或 color。`);
-            }
-            if (descriptor.type === 'number') {
-              if (!Number.isFinite(descriptor.value) ||
-                  (descriptor.min !== undefined && !Number.isFinite(descriptor.min)) ||
-                  (descriptor.max !== undefined && !Number.isFinite(descriptor.max)) ||
-                  (descriptor.step !== undefined && (!Number.isFinite(descriptor.step) || descriptor.step <= 0)) ||
-                  (descriptor.min !== undefined && descriptor.value < descriptor.min) ||
-                  (descriptor.max !== undefined && descriptor.value > descriptor.max)) {
-                throw new Error(`${key}.${name} 的数值参数定义无效。`);
-              }
-            } else if (typeof descriptor.value !== 'string' || !/^#[0-9a-f]{6}$/i.test(descriptor.value)) {
-              throw new Error(`${key}.${name} 的颜色必须为 #rrggbb 格式。`);
-            }
-            result[name] = { ...descriptor };
-          }
-          return result;
-        }
-
-        function createModel(modelFunctionName, modelFunction, registry, params) {
-          const object3D = modelFunction.call(registry, { ...params });
-          if (!(object3D instanceof THREE.Group)) {
-            throw new Error(`${modelFunctionName}() 必须返回 THREE.Group。`);
-          }
-          if (object3D.parent || instances.some((instance) => instance.object3D === object3D)) {
-            throw new Error(`${modelFunctionName}() 必须返回未挂载的新 Group，不能复用已有实例。`);
-          }
-          return object3D;
-        }
-
         function isModelGroup(object) {
-          return object?.isGroup &&
-            (object.userData.pureJS3DGroup === 1 || object.userData.pureJS3DScene === 1) &&
-            !instances.some((instance) => instance.object3D === object);
-        }
-
-        function isLegacyGeometry(object) {
-          return object?.isGroup && object.children.length === 1 &&
-            object.children[0].userData.pureJS3DShape === 1 &&
-            instances.some((instance) => instance.object3D === object &&
-              /^createGeometry(Box|Sphere|Tetrahedron|Cube|Octahedron|Dodecahedron|Icosahedron)$/.test(instance.modelFunctionName));
+          return object?.isGroup && object.userData.pureJS3DGroup === 1;
         }
 
         function isModelPart(object) {
-          if (!object || !(object.isGroup || object.isMesh)) return false;
-          if (object.isMesh && object.userData.pureJS3DShape === 1 &&
-              object.userData.pureJS3DExpressions !== undefined) return true;
-          return instances.some((instance) =>
-            instance.object3D !== object && containsObject(instance.object3D, object));
-        }
-
-        function partTransformBindings(object) {
-          if (object.userData.pureJS3DShape === 1) {
-            if (!object.matrixAutoUpdate) return { locked: null, reason: '手动更新矩阵的部件不能编辑。' };
-            const expressions = object.userData.pureJS3DExpressions ?? {};
-            if (!expressions || typeof expressions !== 'object' || Array.isArray(expressions)) {
-              return { locked: null, reason: '部件属性表达式无效。' };
-            }
-            return { locked: new Set(Object.keys(expressions)) };
-          }
-          const instance = instances.find((candidate) => containsObject(candidate.object3D, object));
-          const locked = new Set();
-          const bindings = object.userData.pureJS3DParameterBindings;
-          if (!object.matrixAutoUpdate) return { locked: null, reason: '手动更新矩阵的部件不能编辑。' };
-          if (bindings === undefined) {
-            return Object.keys(instance.schema).length
-              ? { locked: null, reason: '模型未声明此部件的参数关联，变换暂不可编辑。' }
-              : { locked };
-          }
-          if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings) ||
-              Object.entries(bindings).some(([property, keys]) =>
-                !/^(position|rotation|scale|geometry|material)\.[A-Za-z]\w*$/.test(property) ||
-                !Array.isArray(keys) || !keys.length ||
-                keys.some((key) => typeof key !== 'string' || !Object.hasOwn(instance.schema, key)))) {
-            return { locked: null, reason: '部件参数关联声明无效，变换暂不可编辑。' };
-          }
-          for (const property of Object.keys(bindings)) locked.add(property);
-          return { locked };
+          return Boolean(object?.isMesh && hasTransformExpressions(object));
         }
 
         function isSelectable(object) {
-          if (isLegacyGeometry(object.parent)) return false;
-          return (object.isMesh && object.userData.pureJS3DShape === 1) ||
-            isModelGroup(object) || instances.some((instance) => instance.object3D === object) ||
-            isModelPart(object);
+          return isModelGroup(object) || (object.isMesh && object.userData.pureJS3DShape === 1);
         }
 
         function containsObject(parent, object) {
@@ -1100,13 +1038,12 @@
               const row = document.createElement('button');
               row.type = 'button';
               row.dataset.objectUuid = object.uuid;
-              const type = object.isMesh || isLegacyGeometry(object) ? '基础几何体' : '组';
+              const type = object.isMesh ? '基础几何体' : '组';
               row.textContent = `[${type}] ${object.name || type}`;
               row.title = row.textContent;
               row.setAttribute('aria-pressed', String(selectedObjects.has(object)));
-              const instance = instances.find((candidate) => candidate.object3D === object);
               row.addEventListener('click', (event) => {
-                selectObject(instance ? instance.object3D : object, event.shiftKey || event.metaKey || event.ctrlKey);
+                selectObject(object, event.shiftKey || event.metaKey || event.ctrlKey);
               });
               hierarchyRows.set(object, row);
               item.append(row);
@@ -1132,12 +1069,11 @@
           for (const object of objects) selectedObjects.add(object);
           selectedObject = selectedObjects.size === 1 ? [...selectedObjects][0] : null;
           updateOrbitCenter();
-          selectedInstance = instances.find((instance) => instance.object3D === selectedObject) || null;
-          const transformLocked = selectedObject && Object.keys(selectedObject.userData.pureJS3DExpressions || {}).length > 0;
-          if (selectedObject && !isModelPart(selectedObject) && !transformLocked) transform.attach(selectedObject);
+          const transformLocked = hasTransformExpressions(selectedObject);
+          if (selectedObject && !transformLocked) transform.attach(selectedObject);
           else transform.detach();
           transformButtons.forEach((modeButton) => {
-            modeButton.disabled = !selectedObject || isModelPart(selectedObject) || transformLocked;
+            modeButton.disabled = !selectedObject || transformLocked;
           });
           groupSelectionButton.disabled = selectedObjects.size < 2 || parts.length > 0;
           for (const [object, row] of hierarchyRows) {
@@ -1156,7 +1092,7 @@
             scene.add(helper);
             selectionHelpers.set(object, helper);
           }
-          showParameters(selectedInstance);
+          showParameters();
         }
 
         function selectObject(object, additive = false) {
@@ -1176,103 +1112,43 @@
           setSelection(next);
         }
 
-        function addModel(modelFunctionName, position = [0, 0, 0]) {
-          const before = captureHistory();
-          const registry = window.Models;
-          const modelFunction = registry[modelFunctionName];
-          if (typeof modelFunction !== 'function') {
-            throw new Error(`未找到模型函数 ${modelFunctionName}()。`);
+        function validateModel(root) {
+          if (!(root instanceof THREE.Object3D) || root.parent || !isSelectable(root)) {
+            throw new Error('仅支持声明式模型，请使用带 pureJS3DGroup 或 pureJS3DShape 标记的对象树。');
           }
-          if (!Array.isArray(position) || position.length !== 3 || !position.every(Number.isFinite)) {
-            throw new Error('模型位置必须为三个有限数字组成的数组 [x, y, z]。');
-          }
-          const schema = readParameterSchema(modelFunctionName, registry);
-          const params = Object.fromEntries(Object.entries(schema).map(([key, descriptor]) => [key, descriptor.value]));
-          const template = registry[templateName(modelFunctionName)];
-          if (template !== undefined && typeof template !== 'string') {
-            throw new Error(`${templateName(modelFunctionName)} 必须是模板字符串。`);
-          }
-          let object3D = createModel(modelFunctionName, modelFunction, registry, params);
-          window.PureJS3DGroups.apply(object3D);
-          applyTextures(object3D);
-          object3D.traverse((child) => {
+          root.traverse((child) => {
+            if (!isSelectable(child) || child.userData.pureJS3DModel !== undefined ||
+                child.userData.pureJS3DElement !== undefined) {
+              throw new Error('不支持旧模型节点，请改用声明式组和基础几何体。');
+            }
             readOrigin(child);
             if (child.userData.pureJS3DAnimations !== undefined) {
               child.userData.pureJS3DAnimations =
                 window.PureJS3DAnimations.validate(child.userData.pureJS3DAnimations);
             }
           });
-          const imported = [];
-          const groupVersion = object3D.userData.pureJS3DGroup ?? object3D.userData.pureJS3DScene;
-          if (groupVersion !== undefined) {
-            if (groupVersion !== 1) throw new Error('不支持的模型组格式版本。');
-            object3D.traverse((child) => {
-              const data = child.userData.pureJS3DModel ?? child.userData.pureJS3DElement;
-              if (data === undefined) return;
-              // Read the legacy field only when importing older model groups.
-              const modelFunctionName = data?.modelFunctionName ?? data?.factoryName;
-              if (!(child instanceof THREE.Group) || !data || typeof data !== 'object' ||
-                  typeof modelFunctionName !== 'string' || !/^create[A-Z]\w*$/.test(modelFunctionName) ||
-                  !data.schema || typeof data.schema !== 'object' || Array.isArray(data.schema) ||
-                  !data.params || typeof data.params !== 'object' || Array.isArray(data.params) ||
-                  (data.template !== undefined && typeof data.template !== 'string')) {
-                throw new Error('模型组中的模型信息无效。');
-              }
-              const schema = readParameterSchema(modelFunctionName, { [parameterName(modelFunctionName)]: data.schema });
-              const childParams = { ...data.params };
-              if (Object.keys(childParams).length !== Object.keys(schema).length ||
-                  Object.keys(schema).some((key) => !Object.hasOwn(childParams, key))) {
-                throw new Error(`${modelFunctionName} 的模型参数不完整。`);
-              }
-              const instance = {
-                modelFunctionName, schema, template: data.template,
-                params: childParams, object3D: child, registry
-              };
-              if (typeof data.template === 'string' && data.template.trim()) {
-                instance.modelFunction = new Function('p', generateModelBody(instance));
-              } else if (Object.keys(schema).length) {
-                throw new Error(`${modelFunctionName} 缺少参数模板，无法恢复编辑。`);
-              } else {
-                instance.modelFunction = null;
-              }
-              imported.push(instance);
-            });
-          } else {
-            imported.push({ modelFunctionName, modelFunction, registry, schema, template, params, object3D });
+        }
+
+        function addModel(modelFunctionName, position = [0, 0, 0]) {
+          const before = captureHistory();
+          const modelFunction = window.Models[modelFunctionName];
+          if (typeof modelFunction !== 'function') {
+            throw new Error(`未找到模型函数 ${modelFunctionName}()。`);
           }
-          for (const instance of imported) {
-            const id = `model-${nextInstanceId++}`;
-            const child = instance.object3D;
-            const previousId = child.userData.instanceId;
-            const suffix = ` (${previousId})`;
-            const name = previousId && child.name.endsWith(suffix) ? child.name.slice(0, -suffix.length) : child.name;
-            child.name = `${name || instance.modelFunctionName} (${id})`;
-            child.userData.instanceId = id;
-            instance.id = id;
-            instance.position = child.position;
+          if (!Array.isArray(position) || position.length !== 3 || !position.every(Number.isFinite)) {
+            throw new Error('模型位置必须为三个有限数字组成的数组 [x, y, z]。');
           }
-          if (modelFunction.pureJS3DShape === 1 && groupVersion === 1 && object3D.children.length === 1 &&
-              object3D.children[0].isMesh && object3D.children[0].userData.pureJS3DShape === 1) {
-            object3D = object3D.children[0].removeFromParent();
-          }
+          const object3D = modelFunction();
+          validateModel(object3D);
           object3D.position.set(...position);
           scene.add(object3D);
           modelRoots.push(object3D);
-          instances.push(...imported);
-          if (groupVersion !== undefined) {
-            for (const instance of imported) {
-              for (let parent = instance.object3D.parent; parent && parent !== scene; parent = parent.parent) {
-                parent.userData.pureJS3DGroup = 1;
-              }
-            }
-          }
           renderHierarchy();
           recordHistory(before);
-          return imported.length === 1 && imported[0].object3D === object3D ? imported[0] : object3D;
+          return object3D;
         }
 
         window.addModel = addModel;
-        window.addElement = addModel;
 
         for (const [type, name] of Object.entries(window.PureJS3DGroups.primitives)) {
           const button = document.createElement('button');
@@ -1286,9 +1162,9 @@
           const { primitives } = window.PureJS3DGroups;
           if (!Object.hasOwn(primitives, type)) throw new Error('不支持的几何体类型。');
           const shape = new THREE.Mesh(new THREE[type](), new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.6 }));
-          shape.geometry.userData.pureJS3DGeometryEdits = {};
           shape.name = primitives[type];
           shape.userData.pureJS3DShape = 1;
+          if (type === 'BoxGeometry') shape.userData.pureJS3DStandaloneBox = 1;
           return shape;
         }
 
@@ -1342,7 +1218,7 @@
             const objects = [...selectedObjects];
             if (objects.length < 2) throw new Error('请至少选择两个基础几何体或组。');
             for (const object of objects) {
-              if (object.userData.pureJS3DExpressions !== undefined) {
+              if (hasTransformExpressions(object)) {
                 throw new Error('参数控制自身变换的对象暂不支持成组。');
               }
               try {
@@ -1430,27 +1306,6 @@
         }
 
         function serializeModelRoots(roots, forSession = false) {
-          const modelData = new Map(instances.filter((instance) =>
-            roots.some((root) => containsObject(root, instance.object3D))
-          ).map((instance) => {
-            const scriptIndex = registryScripts.get(instance.registry);
-            const useScript = forSession && instance.modelFunction &&
-              instance.modelFunction === instance.registry[instance.modelFunctionName] && scriptIndex !== undefined;
-            if (!useScript && typeof instance.template === 'string' && instance.template.trim()) {
-              new Function('p', generateModelBody(instance));
-            } else if (!useScript && Object.keys(instance.schema).length) {
-              throw new Error(`${instance.object3D.name} 缺少参数模板，无法导出可编辑模型组。`);
-            } else if (!useScript && forSession && instance.modelFunction) {
-              throw new Error(`${instance.object3D.name} 的模型函数无法恢复。`);
-            }
-            return [instance.object3D.uuid, {
-              modelFunctionName: instance.modelFunctionName,
-              schema: instance.schema,
-              params: instance.params,
-              template: instance.template,
-              ...(useScript ? { scriptIndex } : {})
-            }];
-          }));
           return roots.map((root) => {
             root.updateMatrixWorld(true);
             // Serialize the original material and one image per owner, not the temporary inherited maps.
@@ -1476,21 +1331,12 @@
                 : baseline.matrix;
               baselines.set(object.uuid, matrix.toArray());
             });
-            const attachModelData = (object) => {
-              const data = modelData.get(object.uuid);
+            const prepareSnapshot = (object) => {
               if (baselines.has(object.uuid)) object.matrix = baselines.get(object.uuid);
-              if (object.userData) {
-                object.userData = { ...object.userData };
-                if (object.userData.pureJS3DScene !== undefined) {
-                  object.userData.pureJS3DGroup = object.userData.pureJS3DScene;
-                  delete object.userData.pureJS3DScene;
-                }
-                delete object.userData.pureJS3DElement;
-              }
-              if (data) object.userData = { ...object.userData, pureJS3DModel: data };
-              for (const child of object.children || []) attachModelData(child);
+              if (object.userData) object.userData = { ...object.userData };
+              for (const child of object.children || []) prepareSnapshot(child);
             };
-            attachModelData(snapshot.object);
+            prepareSnapshot(snapshot.object);
             const owner = textureOwner(root);
             if (!forSession && owner && owner !== root) {
               snapshot.object.userData ??= {};
@@ -1506,7 +1352,7 @@
               }
               const info = window.PureJS3DGroups.geometryInfo(geometry);
               // Native constructors omit vertex changes such as a shifted pivot.
-              if (info?.edits && geometry.parameters && geometry.attributes.position.version === 0) {
+              if (info && geometry.parameters && geometry.attributes.position.version === 0) {
                 geometries.set(geometry.uuid, geometry.toJSON());
               } else {
                 const copy = geometry.isInstancedBufferGeometry
@@ -1546,7 +1392,8 @@
                 throw new Error(`${root.name} 的贴图无法序列化。`);
               }
             }
-            return { snapshot, drawRanges };
+            const { object, ...resources } = snapshot;
+            return { object, ...resources, drawRanges };
           });
         }
 
@@ -1555,30 +1402,22 @@
             return `  (${installPureJS3DAnimations.toString()})(window);\n  (${installPureJS3DGroups.toString()})(window);\n`;
           }
           if (version !== 'standard') throw new Error('导出版本无效。');
-          return `  if (!window.PureJS3DGroups?.changeGeometry || !window.PureJS3DAnimations?.parametricVersion) {\n` +
+          return `  if (!window.PureJS3DGroups?.setBoxFaceTexture || !window.PureJS3DAnimations?.parametricVersion) {\n` +
             `    throw new Error('标准版模型需要先加载配套的 animation-runtime.js 和 group-runtime.js。');\n  }\n`;
         }
 
-        function generateModelGroupJS(roots, version = 'standalone') {
-          for (const root of roots) {
-            try {
-              const copy = root.clone(true);
-              delete copy.userData.pureJS3DExpressions;
-              window.PureJS3DGroups.apply(copy);
-            } catch (error) {
-              throw new Error(`无法导出组参数：${error instanceof Error ? error.message : String(error)}`);
-            }
+        function generateModelJS(root, version = 'standalone') {
+          try {
+            const copy = root.clone(true);
+            delete copy.userData.pureJS3DExpressions;
+            window.PureJS3DGroups.apply(copy);
+          } catch (error) {
+            throw new Error(`无法导出组参数：${error instanceof Error ? error.message : String(error)}`);
           }
-          const snapshots = serializeModelRoots(roots);
-          for (const { snapshot } of snapshots) {
-            snapshot.object.matrix = new THREE.Matrix4().toArray();
-            if (snapshot.object.userData) delete snapshot.object.userData.pureJS3DExpressions;
-          }
-          const declarations = snapshots.map(({ snapshot, drawRanges }) => {
-            const { object, ...resources } = snapshot;
-            return { snapshot: { object, ...resources }, drawRanges };
-          });
-          const data = JSON.stringify(declarations, (key, value) => {
+          const [model] = serializeModelRoots([root]);
+          model.object.matrix = new THREE.Matrix4().toArray();
+          delete model.object.userData.pureJS3DExpressions;
+          const data = JSON.stringify(model, (key, value) => {
             if (typeof value === 'number' && !Number.isFinite(value)) {
               throw new Error(`模型组包含无效数字（${key}），无法导出。`);
             }
@@ -1601,116 +1440,10 @@
             ).join(`,\n${indent}`)}\n${'  '.repeat(depth)}}`;
           };
           const source = format(JSON.parse(data), 1);
-          return `(function () {\n  const snapshots = ${source};\n` +
+          return `(function () {\n  const model = ${source};\n` +
             exportRuntime(version) + `  window.Models = window.Models || {};\n` +
-            `  window.Models.createModelGroup = (params) => window.PureJS3DGroups.createGroup(snapshots, params);\n` +
-            (roots.length === 1 && roots[0].isMesh ? `  window.Models.createModelGroup.pureJS3DShape = 1;\n` : '') +
+            `  window.Models.createModelGroup = (params) => window.PureJS3DGroups.createModel(model, params);\n` +
             `})();\n`;
-        }
-
-        function generateModelBody(instance) {
-          if (typeof instance.template !== 'string' || !instance.template.trim()) {
-            throw new Error(`该模型未提供 ${templateName(instance.modelFunctionName)} 模板，无法导出。`);
-          }
-          const values = Object.create(null);
-          const literal = (value) => Object.is(value, -0) ? '-0' : JSON.stringify(value);
-          for (const [key, descriptor] of Object.entries(instance.schema)) {
-            const value = instance.params[key];
-            if ((descriptor.type === 'number' && (!Number.isFinite(value) ||
-                (descriptor.min !== undefined && value < descriptor.min) ||
-                (descriptor.max !== undefined && value > descriptor.max))) ||
-                (descriptor.type === 'color' && (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)))) {
-              throw new Error(`参数 ${key} 的值无效，无法导出。`);
-            }
-            values[key] = value;
-          }
-          const usedParameters = new Set();
-          const body = instance.template.replace(/\{\{(\w+)\}\}/g, (_, key) => {
-            if (!Object.hasOwn(values, key)) throw new Error(`模板引用了未定义的参数 ${key}。`);
-            usedParameters.add(key);
-            const value = literal(values[key]);
-            const property = JSON.stringify(key);
-            return `(p[${property}]?.value ?? p[${property}] ?? ${value})`;
-          });
-          if (body.includes('{{')) throw new Error('模板包含无效的参数占位符。');
-          for (const key of Object.keys(values)) {
-            if (!usedParameters.has(key)) throw new Error(`模板缺少参数 ${key} 的占位符。`);
-          }
-          return body;
-        }
-
-        function collectPartOverrides(root) {
-          const entries = [];
-          const visit = (object, path) => {
-            const { pureJS3DAnimations: animations, pureJS3DTexture: texture } = object.userData;
-            const info = window.PureJS3DGroups.geometryInfo(object.geometry);
-            const geometry = info?.edits && Object.keys(info.edits).length
-              ? { type: info.type, edits: info.edits } : undefined;
-            if (path.length && (animations !== undefined || texture !== undefined || geometry)) {
-              const id = object.userData.pureJS3DPartId;
-              if (id !== undefined && (typeof id !== 'string' || !id)) {
-                throw new Error('部件标识必须是非空字符串。');
-              }
-              entries.push({
-                path, id, type: object.type, name: object.name,
-                geometry,
-                texture, animations: animations === undefined ? undefined : window.PureJS3DAnimations.validate(animations)
-              });
-            }
-            object.children.forEach((child, index) => visit(child, [...path, index]));
-          };
-          visit(root, []);
-          return entries;
-        }
-
-        function generateModelJS(instance, version = 'standalone') {
-          const body = generateModelBody(instance);
-          const literal = (value) => Object.is(value, -0) ? '-0' : JSON.stringify(value);
-          const modelFunction = JSON.stringify(instance.modelFunctionName);
-          const origin = readOrigin(instance.object3D).toArray();
-          const animations = window.PureJS3DAnimations.validate(
-            instance.object3D.userData.pureJS3DAnimations ?? []
-          );
-          const partEdits = [];
-          const collectEdits = (object, path) => {
-            if (path.length && object.userData.pureJS3DPartEdits !== undefined) {
-              const edits = object.userData.pureJS3DPartEdits;
-              applyPartTransformEdits(object.clone(true), [{ path: [], edits }]);
-              const current = Object.fromEntries(Object.entries(edits).map(([property, values]) =>
-                [property, Object.fromEntries(Object.keys(values).map((axis) => [axis, object[property][axis]]))]
-              ));
-              applyPartTransformEdits(object.clone(true), [{ path: [], edits: current }]);
-              partEdits.push({ path, edits: current });
-            }
-            object.children.forEach((child, index) => collectEdits(child, [...path, index]));
-          };
-          collectEdits(instance.object3D, []);
-          const partOverrides = collectPartOverrides(instance.object3D);
-          applyPartOverrides(instance.object3D.clone(true), partOverrides);
-          const texture = textureOwner(instance.object3D)?.userData.pureJS3DTexture;
-          const data = JSON.stringify({ origin, defaults: instance.params, partEdits, partOverrides, animations, texture });
-          let source = `(function () {\n` + exportRuntime(version) + `  window.Models = window.Models || {};\n` +
-            `  const data = JSON.parse(${JSON.stringify(data)});\n` +
-            `  const build = function (p) {\n    p = p || {};${body}\n  };\n` +
-            `  window.Models[${modelFunction}] = function (p) {\n` +
-            `    return window.PureJS3DGroups.createModel(build, p, data);\n  };\n` +
-            `  window.Models[${modelFunction}].pureJS3DRebuild = build;\n`;
-          const template = JSON.stringify(instance.template);
-          const entries = Object.entries(instance.schema).map(([key, descriptor]) => {
-            const value = instance.params[key];
-            descriptor = { ...descriptor, value };
-            const json = JSON.stringify(descriptor);
-            if (json === undefined || !JSON.parse(json)?.type) {
-              throw new Error(`参数 ${key} 的描述无法序列化。`);
-            }
-            return `    [${JSON.stringify(key)}, { ...JSON.parse(${JSON.stringify(json)}), value: ${literal(value)} }]`;
-          });
-          source += `  window.Models[${JSON.stringify(parameterName(instance.modelFunctionName))}] = Object.fromEntries([\n` +
-            `${entries.join(',\n')}\n  ]);\n` +
-            `  window.Models[${JSON.stringify(templateName(instance.modelFunctionName))}] = ${template};\n`;
-          source += '})();\n';
-          new Function(source);
-          return source;
         }
 
         exportModelButton.addEventListener('click', () => {
@@ -1719,13 +1452,8 @@
             stopAnimationPreview();
             const version = exportVersion.value;
             const suffix = version === 'standard' ? '.standard.js' : '.js';
-            if (isModelGroup(selectedObject) || selectedObject.userData.pureJS3DShape === 1) {
-              const name = isModelGroup(selectedObject) ? 'model-group' : 'shape';
-              downloadJS(generateModelGroupJS([selectedObject], version), name + suffix);
-            } else {
-              const source = generateModelJS(selectedInstance, version);
-              downloadJS(source, `${selectedInstance.modelFunctionName.slice('create'.length)}.editable${suffix}`);
-            }
+            const name = isModelGroup(selectedObject) ? 'model-group' : 'shape';
+            downloadJS(generateModelJS(selectedObject, version), name + suffix);
           } catch (error) {
             console.error('导出模型失败：', error);
             window.alert(`导出模型失败：${error instanceof Error ? error.message : String(error)}`);
@@ -1748,108 +1476,6 @@
           const resources = new Set();
           root.traverse((object) => collectObjectResources(object, resources));
           return resources;
-        }
-
-        function preservePartEdits(previous, rebuilt, schema) {
-          const indexParts = (root) => {
-            const parts = new Map();
-            root.traverse((object) => {
-              const id = object.userData.pureJS3DPartId;
-              if (id === undefined) return;
-              if (typeof id !== 'string' || !id || parts.has(id)) {
-                throw new Error('模型部件标识必须是唯一的非空字符串。');
-              }
-              parts.set(id, object);
-            });
-            return parts;
-          };
-          const previousParts = indexParts(previous);
-          const nextParts = indexParts(rebuilt);
-          for (const [id, old] of previousParts) {
-            const object = nextParts.get(id);
-            const edits = old.userData.pureJS3DPartEdits;
-            if (!object || edits === undefined) continue;
-            if (object.type !== old.type || !object.matrixAutoUpdate) {
-              throw new Error(`部件 ${id} 的类型或矩阵不支持恢复编辑。`);
-            }
-            const bindings = object.userData.pureJS3DParameterBindings;
-            if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings) ||
-                Object.entries(bindings).some(([property, keys]) =>
-                  !/^(position|rotation|scale|geometry|material)\.[A-Za-z]\w*$/.test(property) ||
-                  !Array.isArray(keys) || !keys.length ||
-                  keys.some((key) => typeof key !== 'string' || !Object.hasOwn(schema, key)))) {
-              throw new Error(`部件 ${id} 缺少有效的参数关联声明。`);
-            }
-            const kept = {};
-            for (const [property, values] of Object.entries(edits)) {
-              if (!['position', 'rotation', 'scale'].includes(property) ||
-                  !values || typeof values !== 'object' || Array.isArray(values)) {
-                throw new Error(`部件 ${id} 的变换编辑数据无效。`);
-              }
-              for (const axis of Object.keys(values)) {
-                if (!['x', 'y', 'z'].includes(axis) || !Number.isFinite(old[property][axis])) {
-                  throw new Error(`部件 ${id} 的变换编辑数据无效。`);
-                }
-                if (Object.hasOwn(bindings, `${property}.${axis}`)) continue;
-                object[property][axis] = old[property][axis];
-                (kept[property] ??= {})[axis] = old[property][axis];
-              }
-            }
-            if (Object.keys(kept).length) object.userData.pureJS3DPartEdits = kept;
-            object.updateMatrix();
-          }
-        }
-
-        function rebuildInstance(instance, params) {
-          const old = instance.object3D;
-          const parent = old.parent;
-          if (!parent) throw new Error('模型已不在场景中，无法重建。');
-          const rebuild = instance.modelFunction?.pureJS3DRebuild ?? instance.modelFunction;
-          if (typeof rebuild !== 'function') throw new Error('模型缺少可用的重建函数。');
-          const object3D = createModel(instance.modelFunctionName, rebuild, instance.registry, params);
-          setModelOrigin(object3D, readOrigin(old));
-          preservePartEdits(old, object3D, instance.schema);
-          applyPartOverrides(object3D, collectPartOverrides(old), true);
-          setTexture(object3D, old.userData.pureJS3DTexture ?? null, textureOwner(parent)?.userData.pureJS3DTexture);
-          object3D.name = old.name;
-          object3D.userData.instanceId = instance.id;
-          if (old.userData.pureJS3DAnimations !== undefined) {
-            object3D.userData.pureJS3DAnimations =
-              window.PureJS3DAnimations.validate(old.userData.pureJS3DAnimations);
-          }
-          object3D.position.copy(old.position);
-          object3D.quaternion.copy(old.quaternion);
-          object3D.scale.copy(old.scale);
-          const childIndex = parent.children.indexOf(old);
-          parent.add(object3D);
-          parent.remove(old);
-          parent.children.splice(parent.children.indexOf(object3D), 1);
-          parent.children.splice(childIndex, 0, object3D);
-          const rootIndex = modelRoots.indexOf(old);
-          if (rootIndex !== -1) modelRoots[rootIndex] = object3D;
-          instance.object3D = object3D;
-          instance.position = object3D.position;
-          instance.params = params;
-          if (selectedObjects.delete(old)) {
-            selectedObjects.add(object3D);
-            const helper = selectionHelpers.get(old);
-            if (helper) {
-              selectionHelpers.delete(old);
-              helper.setFromObject(object3D);
-              selectionHelpers.set(object3D, helper);
-            }
-          }
-          if (selectedObject === old) {
-            selectedObject = object3D;
-            transform.attach(object3D);
-          }
-          const row = hierarchyRows.get(old);
-          if (row) {
-            hierarchyRows.delete(old);
-            row.dataset.objectUuid = object3D.uuid;
-            hierarchyRows.set(object3D, row);
-          }
-          renderHierarchy();
         }
 
         function updateBasicInfo(force = false) {
@@ -1895,11 +1521,6 @@
               object[property][axis] = value;
               object.updateMatrix();
               object.updateWorldMatrix(true, true);
-              if (isModelPart(object)) {
-                const edits = object.userData.pureJS3DPartEdits ?? {};
-                edits[property] = { ...edits[property], [axis]: value };
-                object.userData.pureJS3DPartEdits = edits;
-              }
               updateOrbitCenter();
               recordHistory(before);
               updateBasicInfo(true);
@@ -2201,7 +1822,17 @@
         const textureRemove = document.querySelector('#texture-remove');
         const texturePreview = document.querySelector('#texture-preview');
         const textureStatus = document.querySelector('#texture-status');
+        const boxFaceTextures = document.querySelector('#box-face-textures');
+        const boxFaceFields = document.querySelector('#box-face-fields');
+        const boxFaceNames = ['右（+X）', '左（-X）', '上（+Y）', '下（-Y）', '前（+Z）', '后（-Z）'];
         let readingTexture = false;
+        let textureFace = null;
+
+        function canEditBoxFaces(object) {
+          return Boolean(object?.isMesh && object.parent === scene &&
+            object.userData.pureJS3DStandaloneBox === 1 &&
+            window.PureJS3DGroups.geometryInfo(object.geometry)?.type === 'BoxGeometry');
+        }
 
         function showTexture() {
           const owner = textureOwner(selectedObject);
@@ -2216,9 +1847,33 @@
           texturePreview.hidden = !owner || nativeMap;
           if (owner && !nativeMap) texturePreview.src = owner.userData.pureJS3DTexture;
           else texturePreview.removeAttribute('src');
+          boxFaceTextures.hidden = !canEditBoxFaces(selectedObject);
+          boxFaceFields.replaceChildren();
+          if (!boxFaceTextures.hidden) {
+            boxFaceNames.forEach((name, index) => {
+              const row = document.createElement('div');
+              row.className = 'animation-actions';
+              const label = document.createElement('span');
+              label.textContent = name;
+              const upload = document.createElement('button');
+              upload.type = 'button';
+              upload.textContent = selectedObject.userData.pureJS3DBoxFaceTextures?.[index] ? '替换' : '上传';
+              upload.setAttribute('aria-label', `${name}上传贴图`);
+              upload.disabled = readingTexture;
+              upload.addEventListener('click', () => { textureFace = index; textureFile.click(); });
+              const remove = document.createElement('button');
+              remove.type = 'button';
+              remove.textContent = '移除';
+              remove.setAttribute('aria-label', `${name}移除贴图`);
+              remove.disabled = readingTexture || !selectedObject.userData.pureJS3DBoxFaceTextures?.[index];
+              remove.addEventListener('click', () => changeTexture(null, index));
+              row.append(label, upload, remove);
+              boxFaceFields.append(row);
+            });
+          }
         }
 
-        async function changeTexture(file) {
+        async function changeTexture(file, face = null) {
           const target = selectedObject;
           if (!target || readingTexture) return;
           try {
@@ -2238,11 +1893,16 @@
               const image = new Image();
               image.src = url;
               await image.decode();
-              if (selectedObject !== target) throw new Error('选择已改变，请重新上传贴图。');
+              if (selectedObject !== target || (face !== null && !canEditBoxFaces(target))) {
+                throw new Error('选择或层级已改变，请重新上传贴图。');
+              }
             }
-            if (url === target.userData.pureJS3DTexture) return;
+            const previous = face === null ? target.userData.pureJS3DTexture
+              : target.userData.pureJS3DBoxFaceTextures?.[face];
+            if ((url ?? undefined) === previous) return;
             const before = captureHistory();
-            setTexture(target, url);
+            if (face === null) setTexture(target, url);
+            else setBoxFaceTexture(target, face, url);
             recordHistory(before);
           } catch (error) {
             console.error('修改贴图失败：', error);
@@ -2253,15 +1913,15 @@
           }
         }
 
-        textureUpload.addEventListener('click', () => textureFile.click());
+        textureUpload.addEventListener('click', () => { textureFace = null; textureFile.click(); });
         textureFile.addEventListener('change', () => {
           const [file] = textureFile.files;
           textureFile.value = '';
-          if (file) changeTexture(file);
+          if (file) changeTexture(file, textureFace);
         });
         textureRemove.addEventListener('click', () => changeTexture(null));
 
-        function showParameters(instance) {
+        function showParameters() {
           updateParameterVisibility();
           showTexture();
           geometryFields.replaceChildren();
@@ -2270,40 +1930,29 @@
           const part = isModelPart(selectedObject);
           let hasExpressions = false;
           selectedObject?.traverse((object) => {
-            if (object.userData.pureJS3DExpressions !== undefined) hasExpressions = true;
+            if (hasTransformExpressions(object)) hasExpressions = true;
           });
-          partNotice.hidden = !part;
-          exportModelButton.disabled = part && selectedObject.userData.pureJS3DShape !== 1;
-          exportVersion.disabled = exportModelButton.disabled;
           removeModelButton.disabled = part;
           editOriginButton.disabled = part || hasExpressions;
-          const animationDisabled = !part && Boolean(selectedObject?.userData.pureJS3DExpressions);
+          const animationDisabled = !part && hasTransformExpressions(selectedObject);
           document.querySelector('#animation-tab').disabled = animationDisabled;
           if (animationDisabled && document.querySelector('#animation-tab').getAttribute('aria-selected') === 'true') {
             selectTab(drawerTabs[0]);
           }
           if (!selectedObject) return;
           const group = isModelGroup(selectedObject);
-          const type = selectedObject.isMesh || isLegacyGeometry(selectedObject) ? '基础几何体' : '组';
+          const type = selectedObject.isMesh ? '基础几何体' : '组';
           parameterTitle.textContent = selectedObject.name || type;
           removeModelButton.textContent = `移除${type}`;
-          const bindings = part ? partTransformBindings(selectedObject) : null;
           const groupExpressions = selectedObject.userData.pureJS3DExpressions || {};
           for (const input of transformValues) {
-            input.disabled = part
-              ? !bindings.locked || bindings.locked.has(input.dataset.transformValue)
-              : !selectedObject.matrixAutoUpdate || Object.hasOwn(groupExpressions, input.dataset.transformValue);
+            input.disabled = !selectedObject.matrixAutoUpdate || Object.hasOwn(groupExpressions, input.dataset.transformValue);
             input.title = input.disabled
-              ? (bindings?.reason || (selectedObject.matrixAutoUpdate ? '此变换由参数控制。' : '手动更新矩阵的对象不能编辑数值变换。'))
+              ? (selectedObject.matrixAutoUpdate ? '此变换由参数控制。' : '手动更新矩阵的对象不能编辑数值变换。')
               : '';
           }
           updateBasicInfo(true);
-          if (part) {
-            partNotice.textContent = bindings.reason || (selectedObject.userData.pureJS3DShape === 1
-              ? '参数关联的变换不可编辑；其他变换在参数变化时保留。'
-              : '参数关联的变换不可编辑；重建时仅保留有稳定标识的部件的非关联变换。');
-          }
-          const mesh = isLegacyGeometry(selectedObject) ? selectedObject.children[0] : selectedObject;
+          const mesh = selectedObject;
           const geometry = mesh.isMesh && window.PureJS3DGroups.geometryInfo(mesh.geometry);
           if (geometry) {
             const labels = {
@@ -2325,20 +1974,20 @@
               type: typeof value === 'boolean' ? 'checkbox' : 'number',
               ...window.PureJS3DGroups.geometryLimits(geometry.type, key)
             }]);
-            renderParameterFields(geometryFields, entries, { mesh, geometry, bindings });
+            renderParameterFields(geometryFields, entries, { mesh, geometry });
           } else {
             geometryFields.textContent = mesh.isMesh ? '此几何体没有可编辑的基础参数。' : '组没有基础几何参数。';
           }
           const groupParameters = group ? selectedObject.userData.pureJS3DParameters : null;
-          const entries = Object.entries(instance?.schema || groupParameters?.params || {});
+          const entries = Object.entries(groupParameters?.params || {});
           if (entries.length) {
-            renderParameterFields(customFields, entries, { instance });
+            renderParameterFields(customFields, entries);
           } else {
             customFields.textContent = `此${type}未在 JS 中定义自定义参数。`;
           }
         }
 
-        function renderParameterFields(container, entries, { mesh, geometry, bindings, instance }) {
+        function renderParameterFields(container, entries, { mesh, geometry } = {}) {
           for (const [key, descriptor] of entries) {
             const label = document.createElement('label');
             const title = document.createElement('span');
@@ -2346,18 +1995,14 @@
             const input = document.createElement('input');
             input.type = descriptor.type;
             input.name = key;
+            if (geometry) input.disabled = Object.hasOwn(mesh.userData.pureJS3DExpressions ?? {}, `geometry.${key}`);
             const currentValue = () => geometry ? mesh.geometry.parameters?.[key] ?? descriptor.value
-              : instance ? instance.params[key] : descriptor.value;
+              : descriptor.value;
             const resetInput = () => {
               if (input.type === 'checkbox') input.checked = currentValue();
               else input.value = currentValue();
             };
             resetInput();
-            if (geometry && bindings?.locked?.has(`geometry.${key}`)) {
-              input.disabled = true;
-              input.title = '此几何参数由组参数控制。';
-              title.textContent += '（组参数控制）';
-            }
             if (descriptor.type === 'number') {
               if (geometry) input.addEventListener('keydown', (event) => {
                 if (event.key === 'Enter') input.blur();
@@ -2367,6 +2012,7 @@
               if (descriptor.max !== undefined) input.max = String(descriptor.max);
             }
             input.addEventListener('change', () => {
+              if (input.disabled) return;
               try {
                 const value = descriptor.type === 'number' ? input.valueAsNumber
                   : descriptor.type === 'checkbox' ? input.checked : input.value;
@@ -2377,8 +2023,6 @@
                 const before = captureHistory();
                 if (geometry) {
                   window.PureJS3DGroups.changeGeometry(mesh, geometry.type, { [key]: value });
-                } else if (instance) {
-                  rebuildInstance(instance, { ...instance.params, [key]: value });
                 } else {
                   const root = modelRoots.find((candidate) => containsObject(candidate, selectedObject));
                   if (!root) throw new Error('参数组已不在场景中。');
@@ -2402,11 +2046,8 @@
           if (!objects.length || objects.some(isModelPart)) return;
           try {
             const before = captureHistory();
-            const removed = instances.filter((instance) =>
-              objects.some((object) => containsObject(object, instance.object3D)));
             setSelection([]);
             for (const object of objects) object.removeFromParent();
-            for (const instance of removed) instances.splice(instances.indexOf(instance), 1);
             for (const object of objects) {
               const rootIndex = modelRoots.indexOf(object);
               if (rootIndex !== -1) modelRoots.splice(rootIndex, 1);
@@ -2433,8 +2074,8 @@
           scene.updateMatrixWorld(true);
           camera.updateMatrixWorld(true);
           raycaster.setFromCamera(pointer, camera);
-          return raycaster.intersectObjects(roots, true)
-            .find((intersection) => intersection.object.isMesh)?.object || null;
+          return withPreviewMaterials(roots, () => raycaster.intersectObjects(roots, true)
+            .find((intersection) => intersection.object.isMesh)?.object || null);
         }
         let pointerDown = null;
         let lastClickValid = false;
@@ -2488,36 +2129,16 @@
 
         async function loadModelRegistry(source) {
           const previousModels = window.Models;
-          const updatedKeys = new Set();
-          window.Models = new Proxy({ ...previousModels }, {
-            set(target, key, value) {
-              updatedKeys.add(key);
-              return Reflect.set(target, key, value);
-            },
-            defineProperty(target, key, descriptor) {
-              updatedKeys.add(key);
-              return Reflect.defineProperty(target, key, descriptor);
-            }
-          });
-
+          window.Models = {};
           try {
             await loadScript(new Blob([source], { type: 'text/javascript' }));
-            const modelFunctions = Object.entries(window.Models).filter(
-              ([name, value]) => /^create[A-Z]\w*$/.test(name) &&
-                typeof value === 'function' && value !== previousModels[name]
-            );
-            if (modelFunctions.length !== 1) {
-              throw new Error('每个脚本必须在 window.Models 上新增或更新且仅新增或更新一个 createXxx() 函数。');
+            const entries = Object.entries(window.Models);
+            if (entries.length !== 1 || !/^create[A-Z]\w*$/.test(entries[0][0]) ||
+                entries[0][0] === 'createScene' || typeof entries[0][1] !== 'function') {
+              throw new Error('仅支持声明式模型，每个脚本只能注册一个 window.Models.createXxx 函数。');
             }
-            const [modelFunctionName] = modelFunctions[0];
-            const schemaName = parameterName(modelFunctionName);
-            const hasNewSchema = updatedKeys.has(schemaName) || window.Models[schemaName] !== previousModels[schemaName];
-            const modelTemplateName = templateName(modelFunctionName);
-            const hasNewTemplate = updatedKeys.has(modelTemplateName) ||
-              window.Models[modelTemplateName] !== previousModels[modelTemplateName];
+            const [modelFunctionName] = entries[0];
             window.Models = { ...previousModels, ...window.Models };
-            if (!hasNewSchema) delete window.Models[schemaName];
-            if (!hasNewTemplate) delete window.Models[modelTemplateName];
             return modelFunctionName;
           } catch (error) {
             window.Models = previousModels;
@@ -2535,8 +2156,7 @@
           if (sessionBlocked || sessionRestoring) return;
           try {
             const data = {
-              version: 1,
-              scripts: modelScripts,
+              version: 2,
               roots: serializeModelRoots(modelRoots, true),
               nextInstanceId, nextGroupId
             };
@@ -2559,78 +2179,18 @@
             stored = sessionStorage.getItem(sessionKey);
             if (!stored) return;
             const data = JSON.parse(stored);
-            if (data.version !== 1 || !Array.isArray(data.scripts) || !Array.isArray(data.roots) ||
-                !data.scripts.every((source) => typeof source === 'string') ||
+            if (data.version !== 2 || !Array.isArray(data.roots) ||
                 !Number.isSafeInteger(data.nextInstanceId) || data.nextInstanceId < 1 ||
                 !Number.isSafeInteger(data.nextGroupId) || data.nextGroupId < 1) {
               throw new Error('保存的数据格式无效。');
             }
-            const registries = [];
-            for (const source of data.scripts) {
-              await loadModelRegistry(source);
-              registryScripts.set(window.Models, registries.length);
-              registries.push(window.Models);
-            }
-            const restoredRoots = [];
-            const restoredInstances = [];
-            const ids = new Set();
-            const loader = new THREE.ObjectLoader();
-            for (const entry of data.roots) {
-              if (!entry?.snapshot?.object || !Array.isArray(entry.drawRanges)) throw new Error('模型快照无效。');
-              const root = loader.parse(entry.snapshot);
-              const ranges = new Map(entry.drawRanges.map(([id, start, count]) => [id, [start, count]]));
-              root.traverse((object) => {
-                const range = object.geometry && ranges.get(object.geometry.uuid);
-                if (range) object.geometry.setDrawRange(range[0], range[1] === null ? Infinity : range[1]);
-                readOrigin(object);
-                if (object.userData.pureJS3DAnimations !== undefined) {
-                  object.userData.pureJS3DAnimations =
-                    window.PureJS3DAnimations.validate(object.userData.pureJS3DAnimations);
-                }
-                const model = object.userData.pureJS3DModel;
-                if (model === undefined) return;
-                const id = object.userData.instanceId;
-                if (!(object instanceof THREE.Group) || typeof id !== 'string' || ids.has(id) ||
-                    !model || typeof model.modelFunctionName !== 'string' ||
-                    !/^create[A-Z]\w*$/.test(model.modelFunctionName) ||
-                    !model.schema || typeof model.schema !== 'object' || Array.isArray(model.schema) ||
-                    !model.params || typeof model.params !== 'object' || Array.isArray(model.params) ||
-                    (model.template !== undefined && typeof model.template !== 'string')) {
-                  throw new Error('保存的模型信息无效。');
-                }
-                ids.add(id);
-                const schema = readParameterSchema(model.modelFunctionName,
-                  { [parameterName(model.modelFunctionName)]: model.schema });
-                if (Object.keys(model.params).length !== Object.keys(schema).length ||
-                    Object.keys(schema).some((key) => !Object.hasOwn(model.params, key))) {
-                  throw new Error(`${model.modelFunctionName} 的模型参数不完整。`);
-                }
-                const registry = model.scriptIndex === undefined ? window.Models : registries[model.scriptIndex];
-                if (!registry) throw new Error(`${model.modelFunctionName} 的原始脚本不存在。`);
-                const instance = {
-                  id, modelFunctionName: model.modelFunctionName, schema, params: { ...model.params },
-                  template: model.template, object3D: object, position: object.position, registry
-                };
-                if (model.scriptIndex !== undefined) {
-                  instance.modelFunction = registry[instance.modelFunctionName];
-                  if (typeof instance.modelFunction !== 'function') throw new Error('保存的模型函数不存在。');
-                } else if (typeof instance.template === 'string' && instance.template.trim()) {
-                  instance.modelFunction = new Function('p', generateModelBody(instance));
-                } else if (Object.keys(schema).length) {
-                  throw new Error(`${instance.modelFunctionName} 缺少参数模板。`);
-                } else {
-                  instance.modelFunction = null;
-                }
-                delete object.userData.pureJS3DModel;
-                restoredInstances.push(instance);
-              });
-              applyTextures(root);
-              restoredRoots.push(root);
-            }
-            modelScripts.push(...data.scripts);
+            const restoredRoots = data.roots.map((model) => {
+              const root = window.PureJS3DGroups.createModel(model);
+              validateModel(root);
+              return root;
+            });
             nextInstanceId = data.nextInstanceId;
             nextGroupId = data.nextGroupId;
-            instances.push(...restoredInstances);
             modelRoots.push(...restoredRoots);
             for (const root of restoredRoots) scene.add(root);
             scene.updateMatrixWorld(true);
@@ -2650,14 +2210,7 @@
           try {
             const source = await file.text();
             const modelFunctionName = await loadModelRegistry(source);
-            modelScripts.push(source);
-            registryScripts.set(window.Models, modelScripts.length - 1);
-            try {
-              addModel(modelFunctionName);
-            } catch (error) {
-              modelScripts.pop();
-              throw error;
-            }
+            addModel(modelFunctionName);
           } catch (error) {
             window.Models = previousModels;
             console.error('模型加载失败：', error);

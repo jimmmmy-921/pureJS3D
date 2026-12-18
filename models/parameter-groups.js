@@ -10,7 +10,10 @@
         pureJS3DGroup: 1,
         pureJS3DParameters: {
           id: 'outer',
-          params: { width: { type: 'number', label: '外层间距', value: 2, min: 0, step: 0.1 } }
+          params: {
+            width: { type: 'number', label: '外层间距', value: 2, min: 0, step: 0.1 },
+            size: { type: 'number', label: '尺寸', value: 1, min: 0.1, step: 0.1 }
+          }
         }
       },
       children: [
@@ -22,7 +25,10 @@
           material: 'box-material',
           userData: {
             pureJS3DShape: 1,
-            pureJS3DExpressions: { 'position.x': '-groups.outer.width / 2' }
+            pureJS3DExpressions: {
+              'position.x': '-groups.outer.width / 2',
+              'geometry.width': 'groups.outer.size'
+            }
           }
         },
         {
@@ -45,7 +51,10 @@
               material: 'sphere-material',
               userData: {
                 pureJS3DShape: 1,
-                pureJS3DExpressions: { 'position.x': 'groups.outer.width / 2 + groups.inner.offset' }
+                pureJS3DExpressions: {
+                  'position.x': 'groups.outer.width / 2 + groups.inner.offset',
+                  'geometry.radius': 'groups.outer.size / 2'
+                }
               }
             }
           ]
@@ -62,25 +71,5 @@
     ]
   };
 
-  window.Models.createParameterGroups = function (params = {}) {
-    const THREE = window.THREE;
-    const object = new THREE.ObjectLoader().parse(JSON.parse(JSON.stringify(model)));
-    const renewed = new Set();
-    const renew = (resource) => {
-      if (!resource || renewed.has(resource)) return;
-      renewed.add(resource);
-      resource.uuid = THREE.MathUtils.generateUUID();
-    };
-    object.traverse((child) => {
-      renew(child);
-      renew(child.geometry);
-      const materials = Array.isArray(child.material) ? child.material : [child.material];
-      materials.forEach(renew);
-    });
-    if (params.texture !== undefined) {
-      if (!window.PureJS3DGroups?.setTexture) throw new Error('传入贴图需要加载 group-runtime.js。');
-      window.PureJS3DGroups.setTexture(object, params.texture);
-    }
-    return object;
-  };
+  window.Models.createParameterGroups = (params) => window.PureJS3DGroups.createModel(model, params);
 })();

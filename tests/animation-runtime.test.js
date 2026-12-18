@@ -257,12 +257,11 @@ test('invalid parameterized targets and results fail without partially moving pa
   assert.throws(() => player.play('bad'), /不存在或不唯一/);
 });
 
-test('parameterized target paths support stable instance names and child indexes', () => {
+test('parameterized target paths support exact child names and child indexes', () => {
   const object = new THREE.Group();
-  for (const id of ['model-1', 'model-2']) {
+  for (let i = 0; i < 2; i++) {
     const child = new THREE.Group();
-    child.name = `Example (${id})`;
-    child.userData.instanceId = id;
+    child.name = 'Example';
     object.add(child);
   }
   const animation = {

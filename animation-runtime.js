@@ -160,13 +160,7 @@ function installPureJS3DAnimations(host) {
         for (const part of path) {
           const matches = typeof part === 'number'
             ? (target.children[part] ? [target.children[part]] : [])
-            : target.children.filter((child) => {
-              const id = child.userData.instanceId;
-              const suffix = ` (${id})`;
-              const name = typeof id === 'string' && child.name.endsWith(suffix)
-                ? child.name.slice(0, -suffix.length) : child.name;
-              return child.name === part || name === part;
-            });
+            : target.children.filter((child) => child.name === part);
           if (matches.length !== 1) throw new Error(`动画目标 ${key} 的部件“${part}”不存在或不唯一。`);
           target = matches[0];
         }

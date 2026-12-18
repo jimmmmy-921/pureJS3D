@@ -1,7 +1,7 @@
 function installPureJS3DGroups(host) {
   if (host.PureJS3DGroups) {
-    if (host.PureJS3DGroups.version !== 1) throw new Error('不兼容的模型组参数版本。');
-    if (host.PureJS3DGroups.changeGeometry) return;
+    if (host.PureJS3DGroups.version !== 2) throw new Error('不兼容的模型声明版本。');
+    if (host.PureJS3DGroups.setBoxFaceTexture) return;
   }
 
   function readParams(group) {
@@ -41,6 +41,10 @@ function installPureJS3DGroups(host) {
     readParams({ userData: { pureJS3DParameters: { id: 'group', params: { [key]: candidate } } } });
   }
 
+  function hasTransformExpressions(object) {
+    return Object.keys(object?.userData.pureJS3DExpressions ?? {}).some(key => !key.startsWith('geometry.'));
+  }
+
   function collect(root, changedGroup, overrides) {
     if (!root?.isObject3D) throw new Error('参数根对象无效。');
     const changes = [];
@@ -68,16 +72,27 @@ function installPureJS3DGroups(host) {
         if (!expressions || typeof expressions !== 'object' || Array.isArray(expressions)) {
           throw new Error('属性表达式声明无效。');
         }
+        const edits = {};
+        const info = object.isMesh && geometryInfo(object.geometry);
         for (const [property, source] of Object.entries(expressions)) {
           const match = /^(position|rotation|scale)\.([xyz])$/.exec(property);
-          if (!match || typeof source !== 'string' || !source.trim()) {
+          const key = property.startsWith('geometry.') && property.slice('geometry.'.length);
+          if ((!match && !(info && key && Object.hasOwn(info.parameters, key))) ||
+              typeof source !== 'string' || !source.trim()) {
             throw new Error(`不支持的属性表达式 ${property}。`);
           }
-          if (!object.matrixAutoUpdate) throw new Error('手动更新矩阵的对象不能使用变换表达式。');
+          if (match && !object.matrixAutoUpdate) throw new Error('手动更新矩阵的对象不能使用变换表达式。');
           const value = new Function('groups', `"use strict"; return (${source});`)(
             Object.freeze(Object.assign(Object.create(null), groups)));
+          if (key) {
+            if (value !== info.parameters[key]) edits[key] = value;
+            continue;
+          }
           if (!Number.isFinite(value)) throw new Error(`属性 ${property} 的表达式必须返回有限数字。`);
           changes.push({ object, property: match[1], axis: match[2], value });
+        }
+        if (Object.keys(edits).length) {
+          changes.push({ object, geometry: buildGeometry(object, info.type, edits) });
         }
       }
       for (const child of object.children) visit(child, groups);
@@ -93,18 +108,21 @@ function installPureJS3DGroups(host) {
     for (const [key, value] of Object.entries(values)) {
       group.userData.pureJS3DParameters.params[key].value = value;
     }
-    for (const { object, property, axis, value } of changes) {
-      object[property][axis] = value;
-      object.updateMatrix();
-    }
-    return changes.length;
+    return commit(changes);
   }
 
   function apply(root) {
-    const changes = collect(root, null, {});
-    for (const { object, property, axis, value } of changes) {
-      object[property][axis] = value;
-      object.updateMatrix();
+    return commit(collect(root, null, {}));
+  }
+
+  function commit(changes) {
+    for (const { object, geometry, property, axis, value } of changes) {
+      if (geometry) {
+        object.geometry = geometry;
+      } else {
+        object[property][axis] = value;
+        object.updateMatrix();
+      }
     }
     return changes.length;
   }
@@ -133,27 +151,44 @@ function installPureJS3DGroups(host) {
         throw new Error('贴图必须为 PNG、JPEG 或 WebP 的 Base64 数据 URL。');
       }
       if (object.isMesh) {
-        const prepare = (material) => {
+        const faces = object.userData.pureJS3DBoxFaceTextures;
+        if (faces !== undefined && (object.userData.pureJS3DStandaloneBox !== 1 ||
+            geometryInfo(object.geometry)?.type !== 'BoxGeometry' || !Array.isArray(faces) ||
+            faces.length !== 6 || faces.some(face => face !== null && (typeof face !== 'string' ||
+              !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(face))))) {
+          throw new Error('长方体六面贴图数据无效。');
+        }
+        const prepare = (material, faceURL) => {
           const base = baseMaterial(material);
-          if (!url || (own === undefined && base.map)) return base;
-          if (overlays.get(material)?.url === url) return material;
+          const currentURL = faceURL ?? url;
+          if (!currentURL || (faceURL == null && own === undefined && base.map)) return base;
+          if (overlays.get(material)?.url === currentURL) return material;
           if (!object.geometry.getAttribute('uv') || !base.color?.isColor || !('map' in base)) {
             throw new Error(`“${object.name || object.type}”缺少 UV 或材质不支持颜色贴图。`);
           }
-          if (!textures.has(url)) {
-            const map = new host.THREE.TextureLoader().load(url, undefined, undefined,
+          if (!textures.has(currentURL)) {
+            const map = new host.THREE.TextureLoader().load(currentURL, undefined, undefined,
               () => console.error('贴图解码失败，请检查 Base64 图片数据。'));
             map.colorSpace = host.THREE.SRGBColorSpace;
-            textures.set(url, map);
+            textures.set(currentURL, map);
           }
           const copy = base.clone();
           copy.color.set(0xffffff);
-          copy.map = textures.get(url);
-          overlays.set(copy, { base, url });
+          copy.map = textures.get(currentURL);
+          overlays.set(copy, { base, url: currentURL });
           return copy;
         };
-        if (Array.isArray(object.material)) {
-          const material = object.material.map(prepare);
+        if (faces) {
+          const materials = Array.isArray(object.material) ? object.material : Array(6).fill(object.material);
+          if (materials.length !== 6) throw new Error('长方体材质必须对应六个面。');
+          const material = materials.map((item, index) => prepare(item, faces[index]));
+          if (!Array.isArray(object.material) || material.some((item, i) => item !== object.material[i])) {
+            changes.push({ object, material });
+          }
+        } else if (object.userData.pureJS3DStandaloneBox === 1 && Array.isArray(object.material)) {
+          changes.push({ object, material: prepare(object.material[0]) });
+        } else if (Array.isArray(object.material)) {
+          const material = object.material.map(item => prepare(item));
           if (material.some((item, i) => item !== object.material[i])) changes.push({ object, material });
         } else {
           const material = prepare(object.material);
@@ -179,12 +214,31 @@ function installPureJS3DGroups(host) {
     }
   }
 
-  function createGroup(snapshots, params = {}) {
+  function setBoxFaceTexture(object, index, url) {
+    if (!object?.isMesh || object.userData.pureJS3DStandaloneBox !== 1 ||
+        geometryInfo(object.geometry)?.type !== 'BoxGeometry' || !Number.isInteger(index) ||
+        index < 0 || index >= 6 || (url !== null && typeof url !== 'string')) {
+      throw new Error('长方体面贴图参数无效。');
+    }
+    const previous = object.userData.pureJS3DBoxFaceTextures;
+    const faces = previous === undefined ? Array(6).fill(null) : [...previous];
+    faces[index] = url;
+    if (faces.every(face => face === null)) delete object.userData.pureJS3DBoxFaceTextures;
+    else object.userData.pureJS3DBoxFaceTextures = faces;
+    try {
+      applyTextures(object);
+    } catch (error) {
+      if (previous === undefined) delete object.userData.pureJS3DBoxFaceTextures;
+      else object.userData.pureJS3DBoxFaceTextures = previous;
+      throw error;
+    }
+  }
+
+  function createModel(model, params = {}) {
     const THREE = host.THREE;
-    const group = new THREE.Group();
-    group.name = 'ModelGroup';
-    group.userData.pureJS3DGroup = 1;
-    const loader = new THREE.ObjectLoader();
+    if (!model?.object) throw new Error('缺少模型对象树。');
+    const root = new THREE.ObjectLoader().parse(JSON.parse(JSON.stringify(model)));
+    const ranges = new Map((model.drawRanges ?? []).map(([id, start, count]) => [id, [start, count]]));
     // Renew each shared resource only once per instance.
     const renewed = new Set();
     const renew = (resource) => {
@@ -192,28 +246,27 @@ function installPureJS3DGroups(host) {
       renewed.add(resource);
       resource.uuid = THREE.MathUtils.generateUUID();
     };
-    for (const { snapshot, drawRanges } of snapshots) {
-      const object = loader.parse(JSON.parse(JSON.stringify(snapshot)));
-      const ranges = new Map(drawRanges.map(([id, start, count]) => [id, [start, count]]));
-      object.traverse((child) => {
-        const range = child.geometry && ranges.get(child.geometry.uuid);
-        if (range) child.geometry.setDrawRange(range[0], range[1] === null ? Infinity : range[1]);
-        renew(child);
-        renew(child.geometry);
-        const materials = Array.isArray(child.material) ? child.material : [child.material];
-        for (const material of materials) {
-          if (!material) continue;
-          renew(material);
-          for (const value of Object.values(material)) {
-            if (value?.isTexture) { renew(value); renew(value.source); }
-          }
+    root.traverse((child) => {
+      if (!(child.isGroup && child.userData.pureJS3DGroup === 1) &&
+          !(child.isMesh && child.userData.pureJS3DShape === 1)) {
+        throw new Error('模型节点必须是声明的组或基础几何体。');
+      }
+      const range = child.geometry && ranges.get(child.geometry.uuid);
+      if (range) child.geometry.setDrawRange(range[0], range[1] === null ? Infinity : range[1]);
+      renew(child);
+      renew(child.geometry);
+      const materials = Array.isArray(child.material) ? child.material : [child.material];
+      for (const material of materials) {
+        if (!material) continue;
+        renew(material);
+        for (const value of Object.values(material)) {
+          if (value?.isTexture) { renew(value); renew(value.source); }
         }
-      });
-      group.add(object);
-      setTexture(object, params?.texture);
-    }
-    apply(group);
-    return group;
+      }
+    });
+    apply(root);
+    setTexture(root, params.texture);
+    return root;
   }
 
   function readOrigin(object) {
@@ -245,31 +298,6 @@ function installPureJS3DGroups(host) {
     object.userData.pureJS3DOrigin = origin.toArray();
   }
 
-  function applyPartTransformEdits(root, entries) {
-    for (const { path, edits } of entries) {
-      let object = root;
-      for (const index of path) {
-        object = object.children[index];
-        if (!object) throw new Error('模型部件的层级发生变化，无法恢复编辑。');
-      }
-      if (!object.matrixAutoUpdate) throw new Error('不能编辑手动更新矩阵的部件。');
-      for (const [property, values] of Object.entries(edits)) {
-        if (!['position', 'rotation', 'scale'].includes(property) ||
-            !values || typeof values !== 'object' || Array.isArray(values)) {
-          throw new Error('部件变换编辑数据无效。');
-        }
-        for (const [axis, value] of Object.entries(values)) {
-          if (!['x', 'y', 'z'].includes(axis) || !Number.isFinite(value)) {
-            throw new Error('部件变换编辑数据无效。');
-          }
-          object[property][axis] = value;
-        }
-      }
-      object.userData.pureJS3DPartEdits = JSON.parse(JSON.stringify(edits));
-      object.updateMatrix();
-    }
-  }
-
   const primitives = {
     BoxGeometry: '长方体', SphereGeometry: '球体', CylinderGeometry: '圆柱体',
     ConeGeometry: '圆锥体', CapsuleGeometry: '胶囊体', PlaneGeometry: '平面',
@@ -283,7 +311,7 @@ function installPureJS3DGroups(host) {
     if (!geometry) return null;
     const { type, parameters } = geometry.userData.pureJS3DGeometry ?? geometry;
     if (!Object.hasOwn(primitives, type) || !parameters) return null;
-    return { type, parameters, edits: geometry.userData.pureJS3DGeometryEdits };
+    return { type, parameters };
   }
 
   function geometryLimits(type, key) {
@@ -298,6 +326,15 @@ function installPureJS3DGroups(host) {
   }
 
   function changeGeometry(object, type, edits) {
+    for (const key of Object.keys(edits)) {
+      if (Object.hasOwn(object.userData.pureJS3DExpressions ?? {}, `geometry.${key}`)) {
+        throw new Error(`几何参数 ${key} 由自定义参数控制，不能直接修改。`);
+      }
+    }
+    object.geometry = buildGeometry(object, type, edits);
+  }
+
+  function buildGeometry(object, type, edits) {
     const old = object.geometry;
     const info = geometryInfo(old);
     if (!info || info.type !== type) throw new Error('基础几何体类型已改变，无法恢复参数。');
@@ -319,60 +356,16 @@ function installPureJS3DGroups(host) {
     const geometry = host.THREE[type].fromJSON(parameters);
     if (origin.lengthSq()) geometry.translate(-origin.x, -origin.y, -origin.z);
     geometry.name = old.name;
-    geometry.userData = { ...old.userData, pureJS3DGeometryEdits: { ...info.edits, ...edits } };
+    geometry.setDrawRange(old.drawRange.start, old.drawRange.count);
+    geometry.userData = { ...old.userData };
     delete geometry.userData.pureJS3DGeometry;
-    object.geometry = geometry;
-  }
-
-  function applyPartOverrides(root, entries, allowMissing = false) {
-    const parts = new Map();
-    if (entries.some((entry) => entry.id !== undefined)) {
-      root.traverse((object) => {
-        const id = object.userData.pureJS3DPartId;
-        if (id === undefined) return;
-        if (typeof id !== 'string' || !id || parts.has(id)) {
-          throw new Error('模型部件标识必须是唯一的非空字符串。');
-        }
-        parts.set(id, object);
-      });
-    }
-    for (const entry of entries) {
-      let object = entry.id === undefined ? root : parts.get(entry.id);
-      if (entry.id === undefined) {
-        for (const index of entry.path) object = object?.children[index];
-      }
-      if (!object && entry.id !== undefined && allowMissing) continue;
-      if (!object || object.type !== entry.type ||
-          (entry.id === undefined && object.name !== entry.name)) {
-        throw new Error('部件的层级或类型发生变化，无法恢复动画或贴图、几何参数。');
-      }
-      if (entry.geometry) changeGeometry(object, entry.geometry.type, entry.geometry.edits);
-      if (entry.animations !== undefined) {
-        object.userData.pureJS3DAnimations = host.PureJS3DAnimations.validate(entry.animations);
-      }
-      if (entry.texture !== undefined) object.userData.pureJS3DTexture = entry.texture;
-    }
-  }
-
-  function createModel(build, params, data) {
-    const object = build(params);
-    setModelOrigin(object, new host.THREE.Vector3(...data.origin));
-    if (Object.entries(data.defaults).every(([key, value]) =>
-      Object.is(params?.[key]?.value ?? params?.[key] ?? value, value))) {
-      applyPartTransformEdits(object, data.partEdits);
-    }
-    applyPartOverrides(object, data.partOverrides ?? data.partAnimations, true);
-    const texture = Object.hasOwn(data.defaults, 'texture') ? undefined : params?.texture;
-    setTexture(object, texture === undefined ? data.texture : texture);
-    object.userData.pureJS3DAnimations = host.PureJS3DAnimations.validate(data.animations);
-    return object;
+    return geometry;
   }
 
   host.PureJS3DGroups = {
-    version: 1, readParams, update, apply, createGroup, createModel,
+    version: 2, readParams, update, apply, createModel, hasTransformExpressions,
     primitives, geometryInfo, geometryLimits, changeGeometry,
-    readOrigin, setModelOrigin, applyPartTransformEdits, applyPartOverrides,
-    applyPartAnimations: applyPartOverrides, textureOwner, baseMaterial, applyTextures, setTexture
+    readOrigin, setModelOrigin, textureOwner, baseMaterial, applyTextures, setTexture, setBoxFaceTexture
   };
 }
 

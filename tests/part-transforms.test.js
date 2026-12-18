@@ -13,13 +13,15 @@ context.THREE = context.ThreeEditorVendor.THREE;
 const { THREE } = context;
 vm.runInContext(fs.readFileSync(path.join(root, 'animation-runtime.js'), 'utf8'), context);
 vm.runInContext(fs.readFileSync(path.join(root, 'group-runtime.js'), 'utf8'), context);
-const { readOrigin, setModelOrigin, applyPartTransformEdits, applyPartOverrides, textureOwner, baseMaterial } = context.PureJS3DGroups;
-Object.assign(context, { readOrigin, setModelOrigin, applyPartTransformEdits, applyPartOverrides, textureOwner, baseMaterial });
+const { readOrigin, setModelOrigin, textureOwner, baseMaterial } = context.PureJS3DGroups;
+Object.assign(context, { readOrigin, setModelOrigin, textureOwner, baseMaterial,
+  hasTransformExpressions: context.PureJS3DGroups.hasTransformExpressions });
 context.Models = {};
-vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
+context.animationPreview = null;
+context.previewMaterials = new WeakMap();
 
 function loadFunction(name) {
-  const start = html.indexOf(`        function ${name}(`);
+  const start = html.search(new RegExp(`        (?:async )?function ${name}\\(`));
   assert.notEqual(start, -1, `${name} not found`);
   const end = html.indexOf('\n        }\n', start);
   assert.notEqual(end, -1, `${name} end not found`);
@@ -27,27 +29,74 @@ function loadFunction(name) {
 }
 
 for (const name of [
-  'parameterName', 'templateName', 'exportRuntime',
-  'containsObject', 'partTransformBindings', 'generateModelBody',
-  'collectPartOverrides',
-  'generateModelJS', 'serializeModelRoots', 'generateModelGroupJS',
-  'preservePartEdits', 'createGeometry', 'isLegacyGeometry', 'isModelGroup', 'isModelPart', 'isSelectable'
+  'exportRuntime', 'generateModelJS', 'serializeModelRoots', 'addModel', 'validateModel', 'loadModelRegistry',
+  'createGeometry', 'isModelGroup', 'isModelPart', 'isSelectable',
+  'previewMaterial', 'withPreviewMaterials'
 ]) loadFunction(name);
 
-function example() {
-  const schema = context.Models.exampleParams;
-  const params = Object.fromEntries(Object.entries(schema).map(([key, value]) => [key, value.value]));
-  const object3D = context.Models.createExample(params);
-  return {
-    modelFunctionName: 'createExample', schema, params, object3D,
-    template: context.Models.exampleTemplate
+test('editor preview renders and picks back faces without changing source materials', () => {
+  const material = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(), material);
+  const raycaster = new THREE.Raycaster(new THREE.Vector3(0, 0, -2), new THREE.Vector3(0, 0, 1));
+  mesh.updateMatrixWorld(true);
+  assert.equal(raycaster.intersectObject(mesh).length, 0);
+  const result = context.withPreviewMaterials([mesh], () => {
+    assert.equal(mesh.material.side, THREE.DoubleSide);
+    assert.ok(raycaster.intersectObject(mesh).length > 0);
+    const shader = { fragmentShader: 'void main() { gl_FragColor = vec4(1.0); }' };
+    mesh.material.onBeforeCompile(shader, {});
+    assert.match(shader.fragmentShader, /!gl_FrontFacing.*\.rgb \*= 0\.5/);
+    return mesh.material;
+  });
+  assert.equal(mesh.material, material);
+  assert.equal(material.side, THREE.FrontSide);
+  material.color.set(0xff0000);
+  context.withPreviewMaterials([mesh], () => {
+    assert.equal(mesh.material, result);
+    assert.equal(mesh.material.color.getHex(), 0xff0000);
+  });
+  assert.throws(() => context.withPreviewMaterials([mesh], () => { throw new Error('test'); }), /test/);
+  assert.equal(mesh.material, material);
+  let disposed = false;
+  result.addEventListener('dispose', () => { disposed = true; });
+  material.dispose();
+  assert.equal(disposed, true);
+});
+
+test('script registration rejects templates and old entry points without replacing the registry', async () => {
+  context.Blob = Blob;
+  context.loadScript = async blob => vm.runInContext(await blob.text(), context);
+  const source = fs.readFileSync(path.join(root, 'models/parameter-groups.js'), 'utf8');
+  assert.equal(await context.loadModelRegistry(source), 'createParameterGroups');
+  const registry = context.Models;
+  for (const script of [
+    'window.Models.createExample = () => new THREE.Group(); window.Models.exampleTemplate = "return null";',
+    'window.Models.createScene = () => new THREE.Group();',
+    'window.Elements = { createExample() {} };'
+  ]) {
+    await assert.rejects(context.loadModelRegistry(script), /声明式模型/);
+    assert.equal(context.Models, registry);
+  }
+  delete context.Elements;
+});
+
+test('import rejects unmarked factory results and embedded legacy model records', () => {
+  context.captureHistory = () => ({});
+  context.Models.createOld = () => new THREE.Group();
+  assert.throws(() => context.addModel('createOld'), /声明式/);
+  context.Models.createOld = () => {
+    const group = new THREE.Group();
+    group.userData.pureJS3DGroup = 1;
+    const shape = context.createGeometry('BoxGeometry');
+    shape.userData.pureJS3DModel = {};
+    group.add(shape);
+    return group;
   };
-}
+  assert.throws(() => context.addModel('createOld'), /旧模型/);
+  delete context.Models.createOld;
+});
 
 test('added geometries are independently selectable mesh leaves across snapshots and export', () => {
-  context.instances = [];
-  context.registryScripts = new WeakMap();
-  context.animationPreview = null;
   const { primitives, changeGeometry, geometryInfo } = context.PureJS3DGroups;
   for (const type of Object.keys(primitives)) {
     const object3D = context.createGeometry(type);
@@ -56,9 +105,9 @@ test('added geometries are independently selectable mesh leaves across snapshots
     const key = Object.keys(object3D.geometry.parameters)[0];
     changeGeometry(object3D, type, { [key]: 0.75 });
     const snapshot = context.serializeModelRoots([object3D], true)[0];
-    vm.runInContext(context.generateModelGroupJS([object3D]), context);
-    for (const shape of [object3D, new THREE.ObjectLoader().parse(snapshot.snapshot),
-      context.Models.createModelGroup().children[0]]) {
+    vm.runInContext(context.generateModelJS(object3D), context);
+    for (const shape of [object3D, new THREE.ObjectLoader().parse(snapshot),
+      context.Models.createModelGroup()]) {
       assert.ok(shape.isMesh);
       assert.equal(shape.children.length, 0);
       assert.equal(context.isSelectable(shape), true);
@@ -70,15 +119,6 @@ test('added geometries are independently selectable mesh leaves across snapshots
     }
   }
   assert.throws(() => context.createGeometry('unknown'), /不支持/);
-});
-
-test('previous editor geometry wrappers expose only one selectable node', () => {
-  const wrapper = new THREE.Group();
-  const mesh = context.createGeometry('SphereGeometry');
-  wrapper.add(mesh);
-  context.instances = [{ object3D: wrapper, modelFunctionName: 'createGeometrySphere' }];
-  assert.equal(context.isSelectable(wrapper), true);
-  assert.equal(context.isSelectable(mesh), false);
 });
 
 test('geometry edits preserve the pivot and leave shared geometry and invalid edits untouched', () => {
@@ -94,8 +134,8 @@ test('geometry edits preserve the pivot and leave shared geometry and invalid ed
   const updated = mesh.geometry;
   assert.throws(() => changeGeometry(mesh, 'BoxGeometry', { widthSegments: 1.5 }), /无效/);
   assert.equal(mesh.geometry, updated);
-  const [{ snapshot }] = context.serializeModelRoots([mesh], true);
-  const restored = new THREE.ObjectLoader().parse(snapshot);
+  const [snapshot] = context.serializeModelRoots([mesh], true);
+  const restored = context.PureJS3DGroups.createModel(snapshot);
   restored.geometry.computeBoundingBox();
   assert.equal(restored.geometry.boundingBox.min.x, -3);
   changeGeometry(restored, 'BoxGeometry', { width: 6 });
@@ -103,71 +143,26 @@ test('geometry edits preserve the pivot and leave shared geometry and invalid ed
   assert.equal(restored.geometry.boundingBox.min.x, -4);
 });
 
-test('model export reapplies only edited geometry fields when group parameters change', () => {
-  const instance = example();
-  context.PureJS3DGroups.changeGeometry(instance.object3D.children[0], 'BoxGeometry', { widthSegments: 4 });
-  vm.runInContext(context.generateModelJS(instance), context);
-  const body = context.Models.createExample({ size: 3 }).children[0];
-  assert.equal(body.geometry.parameters.width, 3);
-  assert.equal(body.geometry.parameters.widthSegments, 4);
-});
-
-test('parameter bindings lock only declared axes and old parameterized models stay read-only', () => {
-  const instance = example();
-  context.instances = [instance];
-  const [body, base] = instance.object3D.children;
-  const bodyBindings = context.partTransformBindings(body);
-  assert.equal(bodyBindings.locked.has('position.y'), true);
-  assert.equal(bodyBindings.locked.has('position.x'), false);
-  assert.equal(context.partTransformBindings(base).locked.size, 0);
-  delete base.userData.pureJS3DParameterBindings;
-  assert.equal(context.partTransformBindings(base).locked, null);
-  base.userData.pureJS3DParameterBindings = { 'position.x': ['missing'] };
-  assert.equal(context.partTransformBindings(base).locked, null);
-  base.matrixAutoUpdate = false;
-  assert.equal(context.partTransformBindings(base).locked, null);
-});
-
-test('model export preserves part transforms and clears them for different parameters', () => {
-  const instance = example();
-  const body = instance.object3D.children[0];
-  body.position.x = 3;
-  body.rotation.z = 0.75;
-  body.userData.pureJS3DPartEdits = { position: { x: 3 }, rotation: { z: 0.75 } };
-  const source = context.generateModelJS(instance);
-  vm.runInContext(source, context);
-
-  const restored = context.Models.createExample();
-  assert.equal(restored.children[0].position.x, 3);
-  assert.equal(restored.children[0].rotation.z, 0.75);
-  assert.equal(restored.children[0].position.y, 1.4);
-  assert.equal(context.Models.createExample({ size: 2 }).children[0].position.x, 0);
-  assert.equal(context.Models.createExample.pureJS3DRebuild(instance.params).children[0].position.x, 0);
-
-  instance.object3D = restored;
-  vm.runInContext(context.generateModelJS(instance), context);
-  assert.equal(context.Models.createExample().children[0].position.x, 3);
-});
-
-test('part edit replay rejects missing paths and invalid values', () => {
-  const rootObject = example().object3D;
-  assert.throws(() => context.applyPartTransformEdits(rootObject, [
-    { path: [99], edits: { position: { x: 1 } } }
-  ]), /层级发生变化/);
-  assert.throws(() => context.applyPartTransformEdits(rootObject, [
-    { path: [0], edits: { position: { x: Infinity } } }
-  ]), /数据无效/);
-});
-
-test('model export preserves the current part position after changing the origin', () => {
-  const instance = example();
-  const body = instance.object3D.children[0];
-  body.position.x = 3;
-  body.userData.pureJS3DPartEdits = { position: { x: 3 } };
-  context.setModelOrigin(instance.object3D, new context.THREE.Vector3(1, 0, 0));
-  assert.equal(body.position.x, 2);
-  vm.runInContext(context.generateModelJS(instance), context);
-  assert.equal(context.Models.createExample().children[0].position.x, 2);
+test('session declarations retain edits, draw ranges and animation when parameters change', () => {
+  vm.runInContext(fs.readFileSync(path.join(root, 'models/parameter-groups.js'), 'utf8'), context);
+  const group = context.Models.createParameterGroups();
+  const box = group.children[0];
+  box.position.y = 3;
+  context.PureJS3DGroups.changeGeometry(box, 'BoxGeometry', { widthSegments: 4 });
+  box.geometry.setDrawRange(3, 6);
+  box.userData.pureJS3DAnimations = [partAnimation()];
+  const [model] = context.serializeModelRoots([group], true);
+  const restored = context.PureJS3DGroups.createModel(JSON.parse(JSON.stringify(model)));
+  context.PureJS3DGroups.update(restored, restored, { width: 6, size: 2 });
+  const part = restored.children[0];
+  assert.equal(part.position.x, -3);
+  assert.equal(part.position.y, 3);
+  assert.equal(part.geometry.parameters.widthSegments, 4);
+  assert.equal(part.geometry.parameters.width, 2);
+  assert.equal(restored.children[1].children[0].geometry.parameters.radius, 1);
+  assert.equal(part.geometry.drawRange.start, 3);
+  assert.equal(part.geometry.drawRange.count, 6);
+  assert.equal(part.userData.pureJS3DAnimations[0].name, 'part move');
 });
 
 test('group export excludes selected root transform and preserves descendant transforms', () => {
@@ -177,6 +172,7 @@ test('group export excludes selected root transform and preserves descendant tra
   group.rotation.set(0.3, 0.6, -0.5);
   group.scale.set(2, 3, 4);
   const child = new THREE.Group();
+  child.userData.pureJS3DGroup = 1;
   child.position.set(1, 2, 3);
   child.rotation.y = 0.4;
   child.scale.set(1.5, 0.5, 2);
@@ -184,11 +180,8 @@ test('group export excludes selected root transform and preserves descendant tra
   group.updateMatrixWorld(true);
   const original = group.matrix.clone();
   const childMatrix = child.matrix.clone();
-  context.instances = [];
-  context.registryScripts = new WeakMap();
-  context.animationPreview = null;
-  vm.runInContext(context.generateModelGroupJS([group]), context);
-  const restored = context.Models.createModelGroup().children[0];
+  vm.runInContext(context.generateModelJS(group), context);
+  const restored = context.Models.createModelGroup();
   assert.ok(restored.matrix.equals(new THREE.Matrix4()));
   assert.ok(restored.children[0].matrix.equals(childMatrix));
   assert.ok(group.matrix.equals(original));
@@ -200,13 +193,12 @@ test('parameter group export retains inner parameters and rejects missing outer 
   context.PureJS3DGroups.apply(outer);
   const inner = outer.children[1];
   context.PureJS3DGroups.update(outer, inner, { offset: 1 });
-  context.instances = [];
-  vm.runInContext(context.generateModelGroupJS([outer]), context);
-  const restored = context.Models.createModelGroup().children[0];
+  vm.runInContext(context.generateModelJS(outer), context);
+  const restored = context.Models.createModelGroup();
   assert.equal(restored.children[1].children[0].position.x, 2);
   context.PureJS3DGroups.update(restored, restored, { width: 4 });
   assert.equal(restored.children[1].children[0].position.x, 3);
-  assert.throws(() => context.generateModelGroupJS([inner]), /无法导出组参数/);
+  assert.throws(() => context.generateModelJS(inner), /无法导出组参数/);
 });
 
 test('group export exposes a readable nested declaration and keeps resource isolation', () => {
@@ -214,14 +206,13 @@ test('group export exposes a readable nested declaration and keeps resource isol
   const outer = context.Models.createParameterGroups();
   outer.userData.extra = JSON.parse('{"__proto__":{"value":7}}');
   context.PureJS3DGroups.apply(outer);
-  context.instances = [];
-  const source = context.generateModelGroupJS([outer]);
-  assert.match(source, /const snapshots = \[\n/);
+  const source = context.generateModelJS(outer);
+  assert.match(source, /const model = \{\n/);
   assert.ok(source.indexOf('"children": [') < source.indexOf('"geometries": ['));
   assert.match(source, /\["__proto__"\]: \{/);
   vm.runInContext(source, context);
-  const first = context.Models.createModelGroup().children[0];
-  const second = context.Models.createModelGroup().children[0];
+  const first = context.Models.createModelGroup();
+  const second = context.Models.createModelGroup();
   assert.equal(first.children[1].children[0].name, '球体');
   assert.equal(first.userData.extra.__proto__.value, 7);
   assert.equal(Object.hasOwn(first.userData.extra, '__proto__'), true);
@@ -231,24 +222,55 @@ test('group export exposes a readable nested declaration and keeps resource isol
   const edited = source.replace('"value": 2,', '"value": 4,');
   assert.notEqual(edited, source);
   vm.runInContext(edited, context);
-  const changed = context.Models.createModelGroup().children[0];
+  const changed = context.Models.createModelGroup();
   assert.equal(changed.children[0].position.x, -2);
   assert.equal(changed.children[1].children[0].position.x, 2.5);
 });
 
-test('declarative example creates independent objects without editor runtime', () => {
+test('declarative example creates independent objects with the shared runtime', () => {
   const host = vm.createContext({ THREE, console });
   host.window = host;
+  vm.runInContext(fs.readFileSync(path.join(root, 'group-runtime.js'), 'utf8'), host);
   vm.runInContext(fs.readFileSync(path.join(root, 'models/parameter-groups.js'), 'utf8'), host);
   const first = host.Models.createParameterGroups();
   const second = host.Models.createParameterGroups();
   assert.equal(first.children[0].geometry.type, 'BoxGeometry');
   assert.equal(first.children[1].children[0].geometry.parameters.radius, 0.5);
   assert.equal(first.userData.pureJS3DParameters.params.width.value, 2);
+  assert.equal(first.children.length, 2);
   assert.notEqual(first.uuid, second.uuid);
   assert.notEqual(first.children[0].geometry.uuid, second.children[0].geometry.uuid);
   first.userData.pureJS3DParameters.params.width.value = 3;
   assert.equal(second.userData.pureJS3DParameters.params.width.value, 2);
+});
+
+test('BufferGeometry teapot is an independent exportable model', () => {
+  vm.runInContext(fs.readFileSync(path.join(root, 'models/teapot.js'), 'utf8'), context);
+  const first = context.Models.createTeapot();
+  const second = context.Models.createTeapot();
+  assert.equal(first.name, 'BufferGeometry 茶壶');
+  assert.deepEqual(Array.from(first.children, (part) => part.name), [
+    '壶身', '壶盖', '壶钮', '壶底饰圈', '壶嘴', '壶把'
+  ]);
+  for (const part of first.children) {
+    assert.equal(part.geometry.isBufferGeometry, true);
+    assert.ok(part.geometry.getAttribute('position').count > 0);
+    assert.ok(part.geometry.getAttribute('normal').count > 0);
+    assert.ok(part.geometry.index.count > 0);
+  }
+  assert.notEqual(first.children[0].geometry, second.children[0].geometry);
+  assert.notEqual(first.children[0].geometry.uuid, second.children[0].geometry.uuid);
+
+  vm.runInContext(context.generateModelJS(first), context);
+  const restored = context.Models.createModelGroup();
+  assert.equal(restored.children.length, 6);
+  for (const [index, part] of restored.children.entries()) {
+    const original = first.children[index].geometry;
+    for (const key of ['position', 'normal', 'uv']) {
+      assert.deepEqual(part.geometry.attributes[key].array, original.attributes[key].array);
+    }
+    assert.deepEqual(part.geometry.index.array, original.index.array);
+  }
 });
 
 test('declared shape export excludes its transform and ancestor bindings', () => {
@@ -258,9 +280,8 @@ test('declared shape export excludes its transform and ancestor bindings', () =>
   const shape = outer.children[1].children[0];
   shape.position.y = 3;
   shape.userData.pureJS3DAnimations = [partAnimation()];
-  context.instances = [];
-  vm.runInContext(context.generateModelGroupJS([shape]), context);
-  const restored = context.Models.createModelGroup().children[0];
+  vm.runInContext(context.generateModelJS(shape), context);
+  const restored = context.Models.createModelGroup();
   assert.equal(restored.isMesh, true);
   assert.deepEqual(Array.from(restored.position.toArray()), [0, 0, 0]);
   assert.equal(restored.userData.pureJS3DExpressions, undefined);
@@ -316,6 +337,64 @@ test('texture inheritance isolates shared materials and restores the closest rem
   assert.equal(base.color.getHex(), 0x123456);
 });
 
+test('standalone Box face textures override and restore individual inherited faces', (t) => {
+  t.mock.method(THREE.TextureLoader.prototype, 'load', url => new THREE.Texture({ src: url }));
+  const { setTexture, setBoxFaceTexture } = context.PureJS3DGroups;
+  const box = context.createGeometry('BoxGeometry');
+  const base = box.material;
+  const group = new THREE.Group();
+  group.userData.pureJS3DGroup = 1;
+  group.add(box);
+  const inherited = 'data:image/png;base64,AAAA';
+  const first = 'data:image/png;base64,BBBB';
+  const second = 'data:image/png;base64,CCCC';
+  setTexture(group, inherited);
+  setBoxFaceTexture(box, 0, first);
+  setBoxFaceTexture(box, 5, second);
+  assert.equal(box.material.length, 6);
+  assert.equal(box.material[0].map.image.src, first);
+  assert.equal(box.material[1].map.image.src, inherited);
+  assert.equal(box.material[5].map.image.src, second);
+  vm.runInContext(context.generateModelJS(group), context);
+  const restored = context.Models.createModelGroup().children[0];
+  assert.equal(restored.material[0].map.image.src, first);
+  assert.equal(restored.material[1].map.image.src, inherited);
+  assert.equal(restored.material[5].map.image.src, second);
+  assert.throws(() => setBoxFaceTexture(box, 1, 'bad'), /六面贴图数据无效/);
+  assert.equal(box.material[1].map.image.src, inherited);
+  assert.throws(() => setBoxFaceTexture(context.createGeometry('SphereGeometry'), 0, first), /无效/);
+  setBoxFaceTexture(box, 0, null);
+  assert.equal(box.material[0].map.image.src, inherited);
+  setBoxFaceTexture(box, 5, null);
+  assert.equal(box.material.map.image.src, inherited);
+  setTexture(group, null);
+  assert.equal(box.material, base);
+});
+
+for (const version of ['standard', 'standalone']) {
+  test(`${version} Box face textures survive snapshot, export and geometry edits`, (t) => {
+    t.mock.method(THREE.TextureLoader.prototype, 'load', url => new THREE.Texture({ src: url }));
+    const { setTexture, setBoxFaceTexture, changeGeometry, createModel } = context.PureJS3DGroups;
+    const box = context.createGeometry('BoxGeometry');
+    const fallback = 'data:image/png;base64,AAAA';
+    const front = 'data:image/png;base64,BBBB';
+    setTexture(box, fallback);
+    setBoxFaceTexture(box, 4, front);
+    changeGeometry(box, 'BoxGeometry', { width: 3 });
+    const [snapshot] = context.serializeModelRoots([box], true);
+    const session = createModel(snapshot);
+    assert.equal(session.material[4].map.image.src, front);
+    assert.equal(session.material[0].map.image.src, fallback);
+    vm.runInContext(context.generateModelJS(box, version), context);
+    const restored = context.Models.createModelGroup();
+    assert.equal(restored.geometry.parameters.width, 3);
+    assert.equal(restored.material[4].map.image.src, front);
+    assert.equal(restored.material[0].map.image.src, fallback);
+    setBoxFaceTexture(restored, 4, null);
+    assert.equal(restored.material.map.image.src, fallback);
+  });
+}
+
 for (const version of ['standard', 'standalone']) {
   test(`${version} embeds textures, supports overrides and freezes inherited shape maps`, (t) => {
     t.mock.method(THREE.TextureLoader.prototype, 'load', url => new THREE.Texture({ src: url }));
@@ -323,74 +402,52 @@ for (const version of ['standard', 'standalone']) {
     const first = 'data:image/png;base64,AAAA';
     const second = 'data:image/png;base64,BBBB';
     const third = 'data:image/png;base64,CCCC';
-    vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
     vm.runInContext(fs.readFileSync(path.join(root, 'models/parameter-groups.js'), 'utf8'), context);
-    context.instances = [];
-    const model = example();
     const group = context.Models.createParameterGroups();
-    for (const object of [model.object3D, group]) {
-      setTexture(object, first);
-      setTexture(object.children[0], second);
-    }
+    setTexture(group, first);
+    setTexture(group.children[0], second);
     const inherited = group.children[1].children[0];
     const before = inherited.material;
-    for (const [object, source] of [
-      [group, context.generateModelGroupJS([group], version)],
-      [model.object3D, context.generateModelJS(model, version)]
-    ]) {
-      assert.equal(source.split(first).length, 2);
-      vm.runInContext(source, context);
-      const create = params => object === group ? context.Models.createModelGroup(params).children[0]
-        : context.Models.createExample(params);
-      const part = obj => object === group ? obj.children[1].children[0] : obj.children[1];
-      assert.equal(part(create()).material.map.image.src, first);
-      const changed = create({ texture: third });
-      assert.equal(part(changed).material.map.image.src, third);
-      assert.equal(changed.children[0].material.map.image.src, second);
-      assert.equal(part(create({ texture: null })).material.map, null);
-    }
+    const source = context.generateModelJS(group, version);
+    assert.equal(source.split(first).length, 2);
+    vm.runInContext(source, context);
+    const create = context.Models.createModelGroup;
+    const part = obj => obj.children[1].children[0];
+    assert.equal(part(create()).material.map.image.src, first);
+    const changed = create({ texture: third });
+    assert.equal(part(changed).material.map.image.src, third);
+    assert.equal(changed.children[0].material.map.image.src, second);
+    assert.equal(part(create({ texture: null })).material.map, null);
     assert.equal(inherited.material, before);
-    vm.runInContext(context.generateModelGroupJS([inherited], version), context);
-    assert.equal(context.Models.createModelGroup().children[0].material.map.image.src, first);
+    vm.runInContext(context.generateModelJS(inherited, version), context);
+    assert.equal(context.Models.createModelGroup().material.map.image.src, first);
   });
 
-  test(`${version} exports run with the advertised dependencies for models, groups and shapes`, () => {
-    vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
+  test(`${version} exports run with the advertised dependencies for groups and shapes`, () => {
     vm.runInContext(fs.readFileSync(path.join(root, 'models/parameter-groups.js'), 'utf8'), context);
-    context.instances = [];
-    const model = example();
-    model.object3D.children[0].userData.pureJS3DAnimations = [partAnimation()];
     const group = context.Models.createParameterGroups();
     const shape = group.children[1].children[0];
     shape.userData.pureJS3DAnimations = [partAnimation()];
     for (const [kind, source] of [
-      ['model', context.generateModelJS(model, version)],
-      ['group', context.generateModelGroupJS([group], version)],
-      ['shape', context.generateModelGroupJS([shape], version)]
+      ['group', context.generateModelJS(group, version)],
+      ['shape', context.generateModelJS(shape, version)]
     ]) {
       const host = vm.createContext({ THREE, console });
       host.window = host;
       if (version === 'standard') {
-        assert.doesNotMatch(source, /installPureJS3D|new THREE.ObjectLoader|function applyPartAnimations/);
+        assert.doesNotMatch(source, /installPureJS3D|new THREE.ObjectLoader/);
         assert.throws(() => vm.runInContext(source, host), /标准版模型需要/);
         for (const file of ['animation-runtime.js', 'group-runtime.js']) {
           vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), host);
         }
       }
       vm.runInContext(source, host);
-      let target;
-      if (kind === 'model') {
-        target = host.Models.createExample({ size: 3 }).children[0];
-        assert.equal(target.geometry.parameters.width, 3);
-        assert.equal(host.Models.exampleTemplate, model.template);
-      } else {
-        const wrapper = host.Models.createModelGroup();
-        target = wrapper.children[0];
-        if (kind === 'group') {
-          host.PureJS3DGroups.update(wrapper, target, { width: 4 });
-          target = target.children[1].children[0];
-          assert.equal(target.position.x, 2.5);
-        }
+      let target = host.Models.createModelGroup();
+      if (kind === 'group') {
+        host.PureJS3DGroups.update(target, target, { width: 4, size: 3 });
+        target = target.children[1].children[0];
+        assert.equal(target.position.x, 2.5);
+        assert.equal(target.geometry.parameters.radius, 1.5);
       }
       const x = target.position.x;
       const player = host.PureJS3DAnimations.createPlayer(target);
@@ -403,111 +460,24 @@ for (const version of ['standard', 'standalone']) {
   });
 }
 
-test('model export preserves part animations for different model parameters', () => {
-  vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
-  const instance = example();
-  instance.object3D.children[0].userData.pureJS3DAnimations = [partAnimation()];
-  vm.runInContext(context.generateModelJS(instance), context);
-  const restored = context.Models.createExample({ size: 2 });
-  const part = restored.children[0];
-  assert.equal(part.userData.pureJS3DAnimations[0].name, 'part move');
-  const player = context.PureJS3DAnimations.createPlayer(part);
-  player.play('part move', 'once');
-  player.update(1);
-  assert.equal(part.position.x, 1);
-  player.stop();
-  assert.equal(part.position.x, 0);
-});
-
-test('parameterized animations on parts survive model export', () => {
-  vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
-  const instance = example();
-  instance.object3D.children[0].userData.pureJS3DAnimations = [{
+test('parameterized animations on parts survive export and parameter updates', () => {
+  vm.runInContext(fs.readFileSync(path.join(root, 'models/parameter-groups.js'), 'utf8'), context);
+  const instance = context.Models.createParameterGroups();
+  instance.children[0].userData.pureJS3DAnimations = [{
     name: 'spin', type: 'parametric', targets: { self: [] },
     params: { speed: { type: 'number', value: 90 } },
     source: 'return { self: { rotation: [0, 0, elapsed * p.speed] } };'
   }];
   vm.runInContext(context.generateModelJS(instance), context);
-  const part = context.Models.createExample().children[0];
+  const restored = context.Models.createModelGroup();
+  context.PureJS3DGroups.update(restored, restored, { width: 4 });
+  const part = restored.children[0];
   const player = context.PureJS3DAnimations.createPlayer(part);
   player.play('spin', 'once');
   player.update(1);
   assert.ok(Math.abs(part.rotation.z - Math.PI / 2) < 1e-10);
   player.stop();
   assert.ok(Math.abs(part.rotation.z) < 1e-10);
-});
-
-test('part animations follow stable ids during rebuild, including deletion', () => {
-  vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
-  const old = example().object3D;
-  old.children[0].userData.pureJS3DAnimations = [partAnimation()];
-  old.children[1].userData.pureJS3DAnimations = [];
-  const rebuilt = context.Models.createExample({ size: 2 });
-  rebuilt.children.reverse();
-  context.applyPartOverrides(rebuilt, context.collectPartOverrides(old), true);
-  const body = rebuilt.children.find((part) => part.userData.pureJS3DPartId === 'body');
-  const base = rebuilt.children.find((part) => part.userData.pureJS3DPartId === 'base');
-  assert.equal(body.userData.pureJS3DAnimations[0].name, 'part move');
-  assert.equal(base.userData.pureJS3DAnimations.length, 0);
-  body.userData.pureJS3DAnimations[0].name = 'changed';
-  assert.equal(old.children[0].userData.pureJS3DAnimations[0].name, 'part move');
-});
-
-test('part animations without identifiers reject mismatched rebuilt paths', () => {
-  const original = new THREE.Group();
-  const child = new THREE.Mesh();
-  child.name = 'part';
-  child.userData.pureJS3DAnimations = [partAnimation()];
-  original.add(child);
-  const rebuilt = original.clone();
-  context.applyPartOverrides(rebuilt, context.collectPartOverrides(original), true);
-  assert.equal(rebuilt.children[0].userData.pureJS3DAnimations[0].name, 'part move');
-  rebuilt.children[0].name = 'different';
-  assert.throws(() => context.applyPartOverrides(rebuilt, context.collectPartOverrides(original), true), /无法恢复动画/);
-});
-
-test('model export rejects ambiguous identifiers on animated parts', () => {
-  vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
-  const instance = example();
-  instance.object3D.children[0].userData.pureJS3DAnimations = [partAnimation()];
-  instance.object3D.children[1].userData.pureJS3DPartId = 'body';
-  assert.throws(() => context.generateModelJS(instance), /标识必须是唯一/);
-});
-
-test('parameter rebuild preserves unbound part edits by stable identity', () => {
-  vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
-  const instance = example();
-  const previous = instance.object3D;
-  const old = previous.children[0];
-  old.position.x = 7;
-  old.userData.pureJS3DPartEdits = { position: { x: 7 } };
-  const rebuilt = context.Models.createExample({ size: 2, color: '#123456' });
-  rebuilt.children.reverse();
-  context.preservePartEdits(previous, rebuilt, instance.schema);
-  const body = rebuilt.children.find((child) => child.userData.pureJS3DPartId === 'body');
-  assert.equal(body.position.x, 7);
-  assert.equal(body.position.y, 1.6);
-  assert.equal(body.geometry.parameters.width, 2);
-  assert.equal(body.material.color.getHexString(), '123456');
-});
-
-test('parameter rebuild drops disappeared or newly bound part edits and rejects duplicate ids', () => {
-  vm.runInContext(fs.readFileSync(path.join(root, 'models/model.js'), 'utf8'), context);
-  const previous = example().object3D;
-  previous.children[0].position.x = 7;
-  previous.children[0].userData.pureJS3DPartEdits = { position: { x: 7 } };
-  const rebuilt = example().object3D;
-  rebuilt.children[0].userData.pureJS3DParameterBindings['position.x'] = ['size'];
-  context.preservePartEdits(previous, rebuilt, context.Models.exampleParams);
-  assert.equal(rebuilt.children[0].position.x, 0);
-  assert.equal(rebuilt.children[0].userData.pureJS3DPartEdits, undefined);
-  rebuilt.remove(rebuilt.children[0]);
-  assert.doesNotThrow(() => context.preservePartEdits(previous, rebuilt, context.Models.exampleParams));
-  rebuilt.children[0].userData.pureJS3DPartId = 'body';
-  const duplicate = new THREE.Group();
-  duplicate.userData.pureJS3DPartId = 'body';
-  rebuilt.add(duplicate);
-  assert.throws(() => context.preservePartEdits(previous, rebuilt, context.Models.exampleParams), /标识必须是唯一/);
 });
 
 test('model transform inputs commit degrees and preserve focused drafts', () => {
