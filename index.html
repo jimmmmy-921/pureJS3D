@@ -22,6 +22,21 @@
         overflow-x: auto;
         border-bottom: 1px solid #334155;
       }
+      #geometry-menu {
+        position: fixed;
+        z-index: 10;
+        top: 32px;
+        display: grid;
+        width: min(220px, 100vw);
+        max-height: calc(100dvh - 32px);
+        overflow-y: auto;
+        padding: 4px 0;
+        border: 1px solid #475569;
+        background: #1e293b;
+        box-shadow: 0 4px 12px rgb(0 0 0 / 35%);
+      }
+      #geometry-menu[hidden] { display: none; }
+      #geometry-menu button { min-height: 32px; text-align: left; }
       #session-status { margin: 0; padding: 4px 12px; color: #fecaca; background: #7f1d1d; }
       #session-status[hidden] { display: none; }
       button {
@@ -194,14 +209,24 @@
     <nav aria-label="主菜单">
       <button id="load-model" type="button" disabled>加载模型</button>
       <input id="model-file" type="file" accept=".js,text/javascript,application/javascript" hidden>
+      <button id="add-geometry" type="button" aria-expanded="false" aria-controls="geometry-menu" disabled>添加几何体 ▾</button>
       <button id="group-selection" type="button" disabled>成组</button>
     </nav>
+    <div id="geometry-menu" role="group" aria-label="添加几何体" hidden>
+      <button type="button" data-geometry="box">长方体</button>
+      <button type="button" data-geometry="sphere">球体</button>
+      <button type="button" data-geometry="tetrahedron">正多面体 · 正四面体</button>
+      <button type="button" data-geometry="cube">正多面体 · 正六面体</button>
+      <button type="button" data-geometry="octahedron">正多面体 · 正八面体</button>
+      <button type="button" data-geometry="dodecahedron">正多面体 · 正十二面体</button>
+      <button type="button" data-geometry="icosahedron">正多面体 · 正二十面体</button>
+    </div>
     <p id="session-status" role="alert" hidden></p>
     <div class="workspace">
       <button id="toggle-hierarchy" class="drawer-toggle" type="button" aria-controls="hierarchy" aria-expanded="true" aria-label="收起层级" title="收起层级">‹</button>
       <button id="toggle-parameters" class="drawer-toggle" type="button" aria-controls="parameters" aria-expanded="false" aria-label="展开信息" title="展开信息" hidden>‹</button>
-      <aside id="hierarchy" aria-label="模型层级">
-        <h2>模型层级</h2>
+      <aside id="hierarchy" aria-label="场景层级">
+        <h2>场景层级</h2>
         <ul id="hierarchy-items"></ul>
       </aside>
       <main id="viewport" aria-label="3D 模型预览">
@@ -313,6 +338,8 @@
     </dialog>
     <script>
       const button = document.querySelector('#load-model');
+      const addGeometryButton = document.querySelector('#add-geometry');
+      const geometryMenu = document.querySelector('#geometry-menu');
       const groupSelectionButton = document.querySelector('#group-selection');
       const workspace = document.querySelector('.workspace');
       const hierarchyPanel = document.querySelector('#hierarchy');
@@ -650,7 +677,7 @@
           for (const root of modelRoots) root.traverse((object) => {
             const baseline = keepPreview && animationPreview?.getBaseline(object);
             nodes.push({
-              object, children: [...object.children], material: object.material, texture: object.userData.pureJS3DTexture,
+              object, children: [...object.children], geometry: object.geometry, material: object.material, texture: object.userData.pureJS3DTexture,
               position: (baseline?.position ?? object.position).clone(),
               quaternion: (baseline?.quaternion ?? object.quaternion).clone(),
               scale: (baseline?.scale ?? object.scale).clone(),
@@ -687,6 +714,7 @@
             object.matrix.copy(state.matrix);
             object.matrixAutoUpdate = state.matrixAutoUpdate;
             object.matrixWorldNeedsUpdate = true;
+            if (state.geometry !== undefined) object.geometry = state.geometry;
             if (state.material !== undefined) object.material = state.material;
             if (state.texture === undefined) delete object.userData.pureJS3DTexture;
             else object.userData.pureJS3DTexture = state.texture;
@@ -714,7 +742,7 @@
 
         function resourcesInSnapshot(snapshot) {
           const resources = new Set();
-          for (const { object, material } of snapshot.nodes) collectObjectResources(object, resources, material);
+          for (const node of snapshot.nodes) collectObjectResources(node, resources);
           return resources;
         }
 
@@ -924,6 +952,9 @@
             const before = values.some((value) => value !== 0) ? captureHistory() : null;
             // M * T(delta) on the root cancels T(-delta) on its children.
             setModelOrigin(originTarget, readOrigin(originTarget).add(delta));
+            if (before && originTarget.isMesh) {
+              originTarget.geometry = originTarget.geometry.clone().translate(-delta.x, -delta.y, -delta.z);
+            }
             originTarget.position.copy(position);
             originTarget.matrix.setPosition(position);
             originTarget.matrixWorldNeedsUpdate = true;
@@ -1000,9 +1031,17 @@
             !instances.some((instance) => instance.object3D === object);
         }
 
+        function isLegacyGeometry(object) {
+          return object?.isGroup && object.children.length === 1 &&
+            object.children[0].userData.pureJS3DShape === 1 &&
+            instances.some((instance) => instance.object3D === object &&
+              /^createGeometry(Box|Sphere|Tetrahedron|Cube|Octahedron|Dodecahedron|Icosahedron)$/.test(instance.modelFunctionName));
+        }
+
         function isModelPart(object) {
           if (!object || !(object.isGroup || object.isMesh)) return false;
-          if (object.isMesh && object.userData.pureJS3DShape === 1) return true;
+          if (object.isMesh && object.userData.pureJS3DShape === 1 &&
+              object.userData.pureJS3DExpressions !== undefined) return true;
           return instances.some((instance) =>
             instance.object3D !== object && containsObject(instance.object3D, object));
         }
@@ -1037,7 +1076,9 @@
         }
 
         function isSelectable(object) {
-          return isModelGroup(object) || instances.some((instance) => instance.object3D === object) ||
+          if (isLegacyGeometry(object.parent)) return false;
+          return (object.isMesh && object.userData.pureJS3DShape === 1) ||
+            isModelGroup(object) || instances.some((instance) => instance.object3D === object) ||
             isModelPart(object);
         }
 
@@ -1056,9 +1097,8 @@
               const row = document.createElement('button');
               row.type = 'button';
               row.dataset.objectUuid = object.uuid;
-              row.textContent = isModelPart(object)
-                ? `[部件] ${object.name || object.type}`
-                : isModelGroup(object) ? `[组] ${object.name || '模型组'}` : object.name;
+              const type = object.isMesh || isLegacyGeometry(object) ? '基础几何体' : '组';
+              row.textContent = `[${type}] ${object.name || type}`;
               row.title = row.textContent;
               row.setAttribute('aria-pressed', String(selectedObjects.has(object)));
               const instance = instances.find((candidate) => candidate.object3D === object);
@@ -1135,21 +1175,21 @@
 
         function addModel(modelFunctionName, position = [0, 0, 0]) {
           const before = captureHistory();
-          const modelFunction = window.Models[modelFunctionName];
+          const registry = window.Models;
+          const modelFunction = registry[modelFunctionName];
           if (typeof modelFunction !== 'function') {
             throw new Error(`未找到模型函数 ${modelFunctionName}()。`);
           }
           if (!Array.isArray(position) || position.length !== 3 || !position.every(Number.isFinite)) {
             throw new Error('模型位置必须为三个有限数字组成的数组 [x, y, z]。');
           }
-          const schema = readParameterSchema(modelFunctionName);
+          const schema = readParameterSchema(modelFunctionName, registry);
           const params = Object.fromEntries(Object.entries(schema).map(([key, descriptor]) => [key, descriptor.value]));
-          const registry = window.Models;
           const template = registry[templateName(modelFunctionName)];
           if (template !== undefined && typeof template !== 'string') {
             throw new Error(`${templateName(modelFunctionName)} 必须是模板字符串。`);
           }
-          const object3D = createModel(modelFunctionName, modelFunction, registry, params);
+          let object3D = createModel(modelFunctionName, modelFunction, registry, params);
           window.PureJS3DGroups.apply(object3D);
           applyTextures(object3D);
           object3D.traverse((child) => {
@@ -1208,6 +1248,10 @@
             instance.id = id;
             instance.position = child.position;
           }
+          if (modelFunction.pureJS3DShape === 1 && groupVersion === 1 && object3D.children.length === 1 &&
+              object3D.children[0].isMesh && object3D.children[0].userData.pureJS3DShape === 1) {
+            object3D = object3D.children[0].removeFromParent();
+          }
           object3D.position.set(...position);
           scene.add(object3D);
           modelRoots.push(object3D);
@@ -1227,10 +1271,73 @@
         window.addModel = addModel;
         window.addElement = addModel;
 
+        function createGeometry(kind) {
+          const geometries = {
+            box: ['长方体', () => new THREE.BoxGeometry(1.5, 1, 1)],
+            sphere: ['球体', () => new THREE.SphereGeometry(0.75, 32, 24)],
+            tetrahedron: ['正四面体', () => new THREE.TetrahedronGeometry(0.9)],
+            cube: ['正六面体', () => new THREE.BoxGeometry(1, 1, 1)],
+            octahedron: ['正八面体', () => new THREE.OctahedronGeometry(0.9)],
+            dodecahedron: ['正十二面体', () => new THREE.DodecahedronGeometry(0.9)],
+            icosahedron: ['正二十面体', () => new THREE.IcosahedronGeometry(0.9)]
+          };
+          if (!Object.hasOwn(geometries, kind)) throw new Error('不支持的几何体类型。');
+          const [name, build] = geometries[kind];
+          const shape = new THREE.Mesh(build(), new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.6 }));
+          shape.name = name;
+          shape.userData.pureJS3DShape = 1;
+          return shape;
+        }
+
+        function closeGeometryMenu() {
+          geometryMenu.hidden = true;
+          addGeometryButton.setAttribute('aria-expanded', 'false');
+        }
+
+        addGeometryButton.addEventListener('click', () => {
+          if (!geometryMenu.hidden) {
+            closeGeometryMenu();
+            return;
+          }
+          const menuWidth = Math.min(220, window.innerWidth);
+          geometryMenu.style.left = `${Math.max(0, Math.min(addGeometryButton.getBoundingClientRect().left, window.innerWidth - menuWidth))}px`;
+          geometryMenu.hidden = false;
+          addGeometryButton.setAttribute('aria-expanded', 'true');
+        });
+        geometryMenu.addEventListener('click', (event) => {
+          const item = event.target.closest('button[data-geometry]');
+          if (!item) return;
+          closeGeometryMenu();
+          try {
+            const shape = createGeometry(item.dataset.geometry);
+            const before = captureHistory();
+            shape.name += ` ${nextInstanceId++}`;
+            scene.add(shape);
+            modelRoots.push(shape);
+            renderHierarchy();
+            setSelection([shape]);
+            recordHistory(before);
+          } catch (error) {
+            console.error('添加几何体失败：', error);
+            window.alert(`添加几何体失败：${error instanceof Error ? error.message : String(error)}`);
+          }
+        });
+        document.addEventListener('click', (event) => {
+          if (!geometryMenu.hidden && !geometryMenu.contains(event.target) && event.target !== addGeometryButton) {
+            closeGeometryMenu();
+          }
+        });
+        document.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape' && !geometryMenu.hidden) {
+            closeGeometryMenu();
+            addGeometryButton.focus();
+          }
+        });
+
         groupSelectionButton.addEventListener('click', () => {
           try {
             const objects = [...selectedObjects];
-            if (objects.length < 2) throw new Error('请至少选择两个模型或模型组。');
+            if (objects.length < 2) throw new Error('请至少选择两个基础几何体或组。');
             for (const object of objects) {
               if (object.userData.pureJS3DExpressions !== undefined) {
                 throw new Error('参数控制自身变换的对象暂不支持成组。');
@@ -1255,8 +1362,8 @@
               else bounds.union(box);
             }
             const group = new THREE.Group();
-            while (scene.getObjectByName(`模型组 ${nextGroupId}`)) nextGroupId++;
-            group.name = `模型组 ${nextGroupId}`;
+            while (scene.getObjectByName(`组 ${nextGroupId}`)) nextGroupId++;
+            group.name = `组 ${nextGroupId}`;
             group.userData.pureJS3DGroup = 1;
             group.position.copy(parent.worldToLocal(bounds.getCenter(new THREE.Vector3())));
             group.updateMatrix();
@@ -1484,7 +1591,9 @@
           const source = format(JSON.parse(data), 1);
           return `(function () {\n  const snapshots = ${source};\n` +
             exportRuntime(version) + `  window.Models = window.Models || {};\n` +
-            `  window.Models.createModelGroup = (params) => window.PureJS3DGroups.createGroup(snapshots, params);\n})();\n`;
+            `  window.Models.createModelGroup = (params) => window.PureJS3DGroups.createGroup(snapshots, params);\n` +
+            (roots.length === 1 && roots[0].isMesh ? `  window.Models.createModelGroup.pureJS3DShape = 1;\n` : '') +
+            `})();\n`;
         }
 
         function generateModelBody(instance) {
@@ -1607,9 +1716,9 @@
           }
         });
 
-        function collectObjectResources(object, resources, current = object.material) {
+        function collectObjectResources(object, resources) {
           if (object.geometry) resources.add(object.geometry);
-          const materials = Array.isArray(current) ? current : [current];
+          const materials = Array.isArray(object.material) ? object.material : [object.material];
           for (const material of new Set([...materials, ...materials.map(baseMaterial)])) {
             if (!material) continue;
             resources.add(material);
@@ -2158,8 +2267,9 @@
           }
           if (!selectedObject) return;
           const group = isModelGroup(selectedObject);
-          parameterTitle.textContent = selectedObject.name || (part ? selectedObject.type : '模型组');
-          removeModelButton.textContent = group ? '移除模型组' : '移除模型';
+          const type = selectedObject.isMesh || isLegacyGeometry(selectedObject) ? '基础几何体' : '组';
+          parameterTitle.textContent = selectedObject.name || type;
+          removeModelButton.textContent = `移除${type}`;
           const bindings = part ? partTransformBindings(selectedObject) : null;
           const groupExpressions = selectedObject.userData.pureJS3DExpressions || {};
           for (const input of transformValues) {
@@ -2176,7 +2286,7 @@
               ? '参数关联的变换不可编辑；其他变换在参数变化时保留。'
               : '参数关联的变换不可编辑；重建时仅保留有稳定标识的部件的非关联变换。');
             const message = document.createElement('p');
-            message.textContent = '部件没有独立参数；变换可在基础信息中修改。';
+            message.textContent = `此${type}没有独立参数；变换可在基础信息中修改。`;
             parameterFields.append(message);
             return;
           }
@@ -2184,7 +2294,7 @@
           const entries = Object.entries(instance?.schema || groupParameters?.params || {});
           if (entries.length === 0) {
             const empty = document.createElement('p');
-            empty.textContent = group ? '请选择组内模型编辑参数。' : '此模型没有可编辑参数。';
+            empty.textContent = `此${type}没有可编辑参数。`;
             parameterFields.append(empty);
             return;
           }
@@ -2503,6 +2613,7 @@
         restoreSession().finally(() => {
           sessionRestoring = false;
           button.disabled = false;
+          addGeometryButton.disabled = false;
         });
       } catch (error) {
         console.error('Three.js 初始化失败：', error);

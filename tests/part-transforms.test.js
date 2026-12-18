@@ -31,7 +31,7 @@ for (const name of [
   'containsObject', 'partTransformBindings', 'generateModelBody',
   'collectPartOverrides',
   'generateModelJS', 'serializeModelRoots', 'generateModelGroupJS',
-  'preservePartEdits'
+  'preservePartEdits', 'createGeometry', 'isLegacyGeometry', 'isModelGroup', 'isModelPart', 'isSelectable'
 ]) loadFunction(name);
 
 function example() {
@@ -43,6 +43,40 @@ function example() {
     template: context.Models.exampleTemplate
   };
 }
+
+test('added geometries are independently selectable mesh leaves across snapshots and export', () => {
+  context.instances = [];
+  context.registryScripts = new WeakMap();
+  context.animationPreview = null;
+  for (const [kind, type] of [
+    ['box', 'BoxGeometry'], ['sphere', 'SphereGeometry'], ['tetrahedron', 'TetrahedronGeometry'],
+    ['cube', 'BoxGeometry'], ['octahedron', 'OctahedronGeometry'],
+    ['dodecahedron', 'DodecahedronGeometry'], ['icosahedron', 'IcosahedronGeometry']
+  ]) {
+    const object3D = context.createGeometry(kind);
+    assert.equal(object3D.geometry.type, type);
+    assert.notEqual(object3D.geometry, context.createGeometry(kind).geometry);
+    const snapshot = context.serializeModelRoots([object3D], true)[0];
+    vm.runInContext(context.generateModelGroupJS([object3D]), context);
+    for (const shape of [object3D, new THREE.ObjectLoader().parse(snapshot.snapshot),
+      context.Models.createModelGroup().children[0]]) {
+      assert.ok(shape.isMesh);
+      assert.equal(shape.children.length, 0);
+      assert.equal(context.isSelectable(shape), true);
+      assert.equal(context.isModelPart(shape), false);
+    }
+  }
+  assert.throws(() => context.createGeometry('unknown'), /不支持/);
+});
+
+test('previous editor geometry wrappers expose only one selectable node', () => {
+  const wrapper = new THREE.Group();
+  const mesh = context.createGeometry('sphere');
+  wrapper.add(mesh);
+  context.instances = [{ object3D: wrapper, modelFunctionName: 'createGeometrySphere' }];
+  assert.equal(context.isSelectable(wrapper), true);
+  assert.equal(context.isSelectable(mesh), false);
+});
 
 test('parameter bindings lock only declared axes and old parameterized models stay read-only', () => {
   const instance = example();
