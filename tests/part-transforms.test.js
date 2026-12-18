@@ -29,10 +29,71 @@ function loadFunction(name) {
 }
 
 for (const name of [
-  'exportRuntime', 'generateModelJS', 'serializeModelRoots', 'addModel', 'validateModel', 'loadModelRegistry',
+  'exportRuntime', 'packModel', 'generateModelJS', 'serializeModelRoots', 'addModel', 'validateModel', 'loadModelRegistry',
   'createGeometry', 'isModelGroup', 'isModelPart', 'isSelectable',
-  'previewMaterial', 'withPreviewMaterials', 'canEditBoxFaces'
+  'previewMaterial', 'withPreviewMaterials', 'canEditBoxFaces', 'setHierarchyExpanded', 'renderHierarchy'
 ]) loadFunction(name);
+
+test('hierarchy branches collapse independently and retain state across rerenders', (t) => {
+  class Element {
+    constructor() {
+      this.children = [];
+      this.attributes = {};
+      this.dataset = {};
+      this.listeners = {};
+      this.hidden = false;
+    }
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    addEventListener(name, listener) { this.listeners[name] = listener; }
+    click(event = {}) { this.listeners.click(event); }
+  }
+  const outer = new THREE.Group();
+  const inner = new THREE.Group();
+  outer.userData.pureJS3DGroup = inner.userData.pureJS3DGroup = 1;
+  const box = context.createGeometry('BoxGeometry');
+  inner.add(box);
+  outer.add(inner);
+  const selections = [];
+  Object.assign(context, {
+    document: { createElement: () => new Element() },
+    modelRoots: [outer],
+    selectedObjects: new Set([box]),
+    hierarchyItems: new Element(),
+    hierarchyRows: new Map(),
+    hierarchyBranches: new Map(),
+    collapsedHierarchy: new WeakSet(),
+    selectObject: (...args) => selections.push(args)
+  });
+  t.after(() => {
+    for (const key of ['document', 'modelRoots', 'selectedObjects', 'hierarchyItems',
+      'hierarchyRows', 'hierarchyBranches', 'collapsedHierarchy', 'selectObject']) delete context[key];
+  });
+  context.renderHierarchy();
+  assert.equal(context.hierarchyBranches.size, 2);
+  let outerBranch = context.hierarchyBranches.get(outer);
+  let innerBranch = context.hierarchyBranches.get(inner);
+  innerBranch.toggle.click();
+  outerBranch.toggle.click();
+  assert.equal(outerBranch.children.hidden, true);
+  assert.equal(innerBranch.children.hidden, true);
+  assert.equal(outerBranch.toggle.attributes['aria-expanded'], 'false');
+  assert.equal(selections.length, 0);
+  assert.equal(context.selectedObjects.has(box), true);
+  context.renderHierarchy();
+  outerBranch = context.hierarchyBranches.get(outer);
+  innerBranch = context.hierarchyBranches.get(inner);
+  assert.equal(outerBranch.children.hidden, true);
+  outerBranch.toggle.click();
+  assert.equal(outerBranch.children.hidden, false);
+  assert.equal(innerBranch.children.hidden, true);
+  innerBranch.toggle.click();
+  assert.equal(innerBranch.children.hidden, false);
+  context.hierarchyRows.get(box).click({ shiftKey: true });
+  assert.equal(selections[0][0], box);
+  assert.equal(selections[0][1], true);
+});
 
 test('editor preview renders and picks back faces without changing source materials', () => {
   const material = new THREE.MeshBasicMaterial({ color: 0xffffff });
@@ -106,7 +167,10 @@ test('added geometries are independently selectable mesh leaves across snapshots
     changeGeometry(object3D, type, { [key]: 0.75 });
     const snapshot = context.serializeModelRoots([object3D], true)[0];
     vm.runInContext(context.generateModelJS(object3D), context);
-    for (const shape of [object3D, new THREE.ObjectLoader().parse(snapshot),
+    assert.equal(snapshot.geometries.length, 0);
+    assert.equal(snapshot.object.geometry.type, type);
+    assert.equal(snapshot.object.geometry.uuid, undefined);
+    for (const shape of [object3D, context.PureJS3DGroups.createModel(snapshot),
       context.Models.createModelGroup()]) {
       assert.ok(shape.isMesh);
       assert.equal(shape.children.length, 0);
@@ -208,7 +272,7 @@ test('group export exposes a readable nested declaration and keeps resource isol
   context.PureJS3DGroups.apply(outer);
   const source = context.generateModelJS(outer);
   assert.match(source, /const model = \{\n/);
-  assert.ok(source.indexOf('"children": [') < source.indexOf('"geometries": ['));
+  assert.ok(source.indexOf('"geometries": [') < source.indexOf('"children": ['));
   assert.match(source, /\["__proto__"\]: \{/);
   vm.runInContext(source, context);
   const first = context.Models.createModelGroup();
@@ -304,6 +368,350 @@ function partAnimation() {
     ]
   };
 }
+
+test('inline geometry and shared materials preserve local bindings through both exports', () => {
+  function width(groups) { return groups.item.amount * 4; }
+  function roughness(groups) { return groups.item.amount; }
+  function shape(uuid, amount, tint) {
+    return {
+      uuid, type: 'Mesh', material: 'paint',
+      geometry: { type: 'BoxGeometry', width: 1, height: 1, depth: 1, bindings: { width } },
+      userData: {
+        pureJS3DShape: 1,
+        pureJS3DParameters: { id: 'item', params: {
+          amount: { type: 'number', value: amount }, tint: { type: 'color', value: tint }
+        } },
+        pureJS3DExpressions: { 'position.x': width }
+      }
+    };
+  }
+  const model = {
+    functions: { width, roughness },
+    materials: [{ uuid: 'paint', type: 'MeshStandardMaterial',
+      bindings: { color: 'groups.item.tint', roughness } }],
+    geometries: [],
+    object: { uuid: 'root', type: 'Group', userData: { pureJS3DGroup: 1 },
+      children: [shape('left', 0.25, '#ff0000'), shape('right', 0.75, '#00ff00')] }
+  };
+  const { createModel, update } = context.PureJS3DGroups;
+  const original = createModel(model);
+  for (const version of ['standard', 'standalone']) {
+    const source = context.generateModelJS(original, version);
+    const capture = { PureJS3DGroups: { version: 4, textureBindingVersion: 1, createModel: data => data } };
+    vm.runInNewContext(source, { window: capture });
+    const declaration = capture.Models.createModelGroup();
+    assert.deepEqual(Object.keys(declaration), ['functions', 'materials', 'geometries', 'object']);
+    assert.equal(declaration.geometries.length, 0);
+    assert.equal(typeof declaration.object.children[0].geometry.bindings.width, 'function');
+    assert.equal(typeof declaration.materials[0].bindings.roughness, 'function');
+    const instance = createModel(declaration);
+    const [left, right] = instance.children;
+    update(instance, left, { amount: 0.5, tint: '#112233' });
+    assert.equal(left.material.color.getHexString(), '112233');
+    assert.equal(left.material.roughness, 0.5);
+    assert.equal(left.geometry.parameters.width, 2);
+    assert.equal(left.position.x, 2);
+    assert.equal(right.material.color.getHexString(), '00ff00');
+    assert.equal(right.material.roughness, 0.75);
+    assert.equal(right.geometry.parameters.width, 3);
+    assert.throws(() => update(instance, left, { amount: 2, tint: '#000000' }), /roughness/);
+    assert.equal(left.userData.pureJS3DParameters.params.amount.value, 0.5);
+    assert.equal(left.material.color.getHexString(), '112233');
+    vm.runInContext(context.generateModelJS(left, version), context);
+    const single = context.Models.createModelGroup({ amount: 0.25 });
+    assert.equal(single.position.x, 0);
+    assert.equal(single.geometry.parameters.width, 1);
+    assert.equal(single.material.roughness, 0.25);
+  }
+  assert.throws(() => createModel({ ...model, parameters: {} }), /顶层字段/);
+  assert.throws(() => createModel({ ...model, textures: [] }), /顶层字段/);
+  assert.throws(() => createModel({ ...model, geometries: [{ uuid: 'box', type: 'BoxGeometry' }] }), /Mesh.geometry/);
+  const invalid = shape('invalid', 0.25, '#ff0000');
+  invalid.geometry = { type: 'BufferGeometry', data: {} };
+  assert.throws(() => createModel({ ...model, object: invalid }), /缓冲几何体 UUID/);
+});
+
+test('mixed trees keep shared vertex data in the table and per-mesh draw ranges inline', () => {
+  const group = new THREE.Group();
+  group.userData.pureJS3DGroup = 1;
+  const box = context.createGeometry('BoxGeometry');
+  box.geometry.setDrawRange(3, 6);
+  const mesh = context.createGeometry('SphereGeometry');
+  mesh.geometry = new THREE.BufferGeometry().copy(mesh.geometry);
+  group.add(box, mesh, mesh.clone());
+  const [snapshot] = context.serializeModelRoots([group], true);
+  assert.equal(snapshot.geometries.length, 1);
+  assert.equal(snapshot.geometries[0].type, 'BufferGeometry');
+  assert.deepEqual(Array.from(snapshot.object.children[0].geometry.drawRange), [3, 6]);
+  assert.equal(snapshot.object.children[1].geometry, snapshot.geometries[0].uuid);
+  assert.equal(snapshot.object.children[2].geometry, snapshot.geometries[0].uuid);
+  for (const version of ['standard', 'standalone']) {
+    vm.runInContext(context.generateModelJS(group, version), context);
+    const [simple, first, second] = context.Models.createModelGroup().children;
+    assert.equal(simple.geometry.drawRange.start, 3);
+    assert.equal(simple.geometry.drawRange.count, 6);
+    assert.equal(first.geometry, second.geometry);
+    assert.equal(first.geometry.attributes.position.count, mesh.geometry.attributes.position.count);
+  }
+});
+
+test('canvas textures are read-only, inherited and overridden per instance without drawing replaced faces', (t) => {
+  const labels = [];
+  context.document = { createElement: () => ({ getContext: () => ({
+    fillRect() {}, fillText(text, x, y) { labels.push([text, x, y]); }
+  }) }) };
+  t.after(() => { delete context.document; });
+  vm.runInContext(fs.readFileSync(path.join(root, 'models/procedural-texture.js'), 'utf8'), context);
+  const { createDevice } = context.Models;
+  const { setTexture, setBoxFaceTexture, applyTextures, createModel } = context.PureJS3DGroups;
+  const custom = new THREE.Texture();
+  const device = createDevice({ textures: { label: custom } });
+  const panel = device.children[0];
+  assert.equal(panel.material[4].map, custom);
+  assert.equal(panel.material[0].map, panel.material[1].map);
+  assert.equal(panel.material[0].map.colorSpace, THREE.SRGBColorSpace);
+  assert.deepEqual(labels, []);
+  assert.throws(() => setTexture(device, null), /只读/);
+  assert.throws(() => setTexture(panel, 'data:image/png;base64,AAAA'), /只读/);
+  assert.throws(() => setBoxFaceTexture(panel, 4, null), /只读/);
+  assert.throws(() => setBoxFaceTexture(panel, 0, 'data:image/png;base64,AAAA'), /只读/);
+  applyTextures(device);
+  assert.equal(panel.material[4].map, custom);
+  const original = createDevice();
+  assert.deepEqual(labels, [['设备 A01', 256, 128]]);
+  assert.notEqual(original.children[0].material[0].map, panel.material[0].map);
+  assert.throws(() => createDevice({ textures: { label: 'invalid' } }), /THREE.Texture/);
+  assert.throws(() => createDevice({ textures: { typo: custom } }), /未找到/);
+  const [snapshot] = context.serializeModelRoots([device], true);
+  assert.equal(snapshot.images, undefined);
+  assert.equal(snapshot.materials.length, 3);
+  assert.equal(snapshot.materials.find(m => m.uuid === snapshot.object.material).map.name, 'grid');
+  const front = snapshot.object.children[0].material[4];
+  assert.equal(snapshot.materials.find(m => m.uuid === front).map.name, 'label');
+  assert.equal(snapshot.object.children[0].userData.pureJS3DBoxFaceTextures, undefined);
+  assert.equal(createModel(snapshot).children[0].material[4].map.isCanvasTexture, true);
+  const bad = JSON.parse(JSON.stringify(snapshot));
+  const grid = bad.materials.find(item => item.map?.name === 'grid').map;
+  delete grid.draw;
+  grid.source = 'throw new Error("bad grid")';
+  assert.throws(() => createModel(bad), /grid.*bad grid/);
+  grid.width = -1;
+  assert.throws(() => createModel(bad), /尺寸/);
+});
+
+test('custom text redraws only the bound texture and failed updates keep the previous label', (t) => {
+  const labels = [];
+  context.document = { createElement: () => ({ getContext: () => ({
+    fillRect() {}, fillText(text) {
+      if (text === 'fail') throw new Error('drawing error');
+      labels.push(text);
+    }
+  }) }) };
+  t.after(() => { delete context.document; });
+  vm.runInContext(fs.readFileSync(path.join(root, 'models/procedural-texture.js'), 'utf8'), context);
+  const { createDevice } = context.Models;
+  const { update, readParams, createModel } = context.PureJS3DGroups;
+  const rootGroup = createDevice({ title: '设备 B02' });
+  const box = rootGroup.children[0];
+  const grid = box.material[0].map;
+  const label = box.material[4].map;
+  update(rootGroup, rootGroup, { title: '' });
+  assert.equal(box.material[0].map, grid);
+  assert.notEqual(box.material[4].map, label);
+  const current = box.material[4].map;
+  assert.throws(() => update(rootGroup, rootGroup, { title: 123 }), /字符串/);
+  assert.throws(() => update(rootGroup, rootGroup, { title: 'fail' }), /drawing error/);
+  assert.equal(readParams(rootGroup).title, '');
+  assert.equal(box.material[4].map, current);
+  const external = new THREE.Texture();
+  const custom = createDevice({ textures: { label: external } });
+  update(custom, custom, { title: '设备 C03' });
+  assert.equal(custom.children[0].material[4].map, external);
+  const [snapshot] = context.serializeModelRoots([custom], true);
+  createModel(snapshot);
+  createDevice();
+  assert.deepEqual(labels, ['设备 B02', '', '设备 C03', '设备 A01']);
+  snapshot.materials.find(item => item.map?.name === 'label').map.bindings.title = 'groups.missing.title';
+  assert.throws(() => createModel(snapshot), /绑定/);
+});
+
+for (const version of ['standard', 'standalone']) {
+  test(`${version} exports canvas programs instead of runtime maps, including inherited shape textures`, (t) => {
+    const document = { createElement: () => ({ getContext: () => ({ fillRect() {}, fillText() {} }) }) };
+    context.document = document;
+    t.after(() => { delete context.document; });
+    vm.runInContext(fs.readFileSync(path.join(root, 'models/procedural-texture.js'), 'utf8'), context);
+    const custom = new THREE.Texture();
+    const device = context.Models.createDevice({ title: '设备 D04', textures: { label: custom } });
+    device.userData.pureJS3DAnimations = [];
+    for (const node of [device, device.children[0]]) {
+      const host = vm.createContext({ THREE, console, document });
+      host.window = host;
+      if (version === 'standard') {
+        vm.runInContext(fs.readFileSync(path.join(root, 'group-runtime.js'), 'utf8'), host);
+      }
+      const source = context.generateModelJS(node, version);
+      assert.throws(() => vm.runInNewContext(source, {
+        window: { THREE, PureJS3DGroups: { version: 4 } }
+      }), /标准版模型需要|不兼容的模型运行时/);
+      assert.doesNotMatch(source, /installPureJS3DAnimations|PureJS3DAnimations|animation-runtime\.js/);
+      assert.doesNotMatch(source, /"(metadata|matrix|layers|up|drawRanges|pureJS3DAnimations|pureJS3DBoxFaceSingleMaterial)":/);
+      assert.match(source, /"material": \[/);
+      assert.doesNotMatch(source, /"(pureJS3DTexture|pureJS3DBoxFaceTextures|textures|images)":/);
+      assert.ok(!source.includes(custom.uuid));
+      assert.equal(source.match(/const fillBackground =/g)?.length, 1);
+      assert.match(source, /"draw": functions\["drawLabel"\]/);
+      if (version === 'standard') {
+        const previous = { PureJS3DGroups: { boxFaceVersion: 2 }, PureJS3DAnimations: { parametricVersion: 1 } };
+        assert.throws(() => vm.runInNewContext(source, { window: previous }), /标准版模型需要/);
+      }
+      vm.runInContext(source, host);
+      const create = host.Models.createModelGroup;
+      const panel = obj => obj.isGroup ? obj.children[0] : obj;
+      const restored = panel(create());
+      assert.equal(host.PureJS3DAnimations, undefined);
+      assert.equal(restored.material[0].map.isCanvasTexture, true);
+      assert.equal(restored.material[4].map.image.width, 512);
+      if (node.isGroup) {
+        assert.equal(restored.userData.pureJS3DBoxFaceTextures[4].params.title, undefined);
+        assert.equal(host.PureJS3DGroups.textureParamsAt(restored, restored.userData.pureJS3DBoxFaceTextures[4]).title, '设备 D04');
+        const changed = create({ title: '新铭牌' });
+        const changedPanel = panel(changed);
+        assert.equal(host.PureJS3DGroups.textureParamsAt(changedPanel, changedPanel.userData.pureJS3DBoxFaceTextures[4]).title, '新铭牌');
+      } else {
+        assert.equal(restored.userData.pureJS3DBoxFaceTextures[4].params.title, '设备 D04');
+        assert.equal(restored.userData.pureJS3DBoxFaceTextures[4].bindings, undefined);
+      }
+      assert.equal(panel(create({ textures: { label: custom } })).material[4].map, custom);
+    }
+  });
+}
+
+test('texture declarations keep defaults while shared and inherited bindings resolve at their owners', (t) => {
+  const drawn = [];
+  context.document = { createElement: () => ({ getContext: () => ({
+    fillText(text) { drawn.push(text); }
+  }) }) };
+  t.after(() => { delete context.document; });
+  const texture = (name, path) => ({
+    type: 'canvas', name, params: { title: 'fallback', fixed: 'fixed' },
+    bindings: { title: path }, source: 'ctx.fillText(p.title + ":" + p.fixed, 0, 0);'
+  });
+  const shape = (uuid, title) => ({
+    uuid, type: 'Mesh', geometry: { type: 'BoxGeometry' }, material: 'paint',
+    userData: { pureJS3DShape: 1, pureJS3DParameters: {
+      id: 'item', params: { title: { type: 'string', value: title } }
+    } }
+  });
+  const model = {
+    functions: {}, geometries: [],
+    materials: [
+      { uuid: 'paint', type: 'MeshStandardMaterial', map: texture('local', 'groups.item.title') },
+      { uuid: 'group', type: 'MeshStandardMaterial', map: texture('inherited', 'groups.root.title') },
+      { uuid: 'plain', type: 'MeshStandardMaterial' }
+    ],
+    object: {
+      uuid: 'root', type: 'Group', material: 'group', userData: {
+        pureJS3DGroup: 1, pureJS3DParameters: { id: 'root', params: { title: { type: 'string', value: 'parent' } } }
+      },
+      children: [shape('a', 'A'), shape('b', 'B'), {
+        uuid: 'subgroup', type: 'Group', userData: { pureJS3DGroup: 1 }, children: [{
+          uuid: 'c', type: 'Mesh', geometry: { type: 'BoxGeometry' }, material: 'plain',
+          userData: { pureJS3DShape: 1, pureJS3DParameters: {
+            id: 'item', params: { title: { type: 'string', value: 'child' } }
+          } }
+        }]
+      }]
+    }
+  };
+  model.materials[0].map.params.extra = 'extra fallback';
+  model.materials[0].map.bindings.extra = 'groups.root.title';
+  const { createModel, update, textureParamsAt } = context.PureJS3DGroups;
+  const instance = createModel(model);
+  const [a, b, subgroup] = instance.children;
+  const inherited = subgroup.children[0];
+  assert.deepEqual(drawn, ['parent:fixed', 'A:fixed', 'B:fixed']);
+  const aMap = a.material.map, bMap = b.material.map, inheritedMap = inherited.material.map;
+  assert.equal(a.userData.pureJS3DTexture.params.title, 'fallback');
+  assert.equal(textureParamsAt(a, a.userData.pureJS3DTexture).title, 'A');
+  update(instance, a, { title: 'A2' });
+  assert.notEqual(a.material.map, aMap);
+  assert.equal(b.material.map, bMap);
+  assert.equal(inherited.material.map, inheritedMap);
+  update(instance, inherited, { title: 'other child' });
+  assert.equal(inherited.material.map, inheritedMap);
+  update(instance, instance, { title: 'parent2' });
+  assert.notEqual(inherited.material.map, inheritedMap);
+  assert.ok(drawn.includes('parent2:fixed'));
+  const [session] = context.serializeModelRoots([instance], true);
+  assert.equal(session.materials.find(m => m.map?.name === 'local').map.params.title, 'fallback');
+  assert.equal(session.materials.find(m => m.map?.name === 'local').map.params.extra, 'extra fallback');
+  assert.equal(session.materials.find(m => m.map?.name === 'inherited').map.params.title, 'fallback');
+  const restored = createModel(session);
+  assert.equal(textureParamsAt(restored.children[0], restored.children[0].userData.pureJS3DTexture).title, 'A2');
+  for (const version of ['standard', 'standalone']) {
+    const capture = { PureJS3DGroups: { version: 4, textureBindingVersion: 1, createModel: data => data } };
+    vm.runInNewContext(context.generateModelJS(instance, version), { window: capture });
+    const declaration = capture.Models.createModelGroup();
+    assert.equal(declaration.materials.find(m => m.map?.name === 'local').map.params.title, 'fallback');
+    assert.equal(declaration.materials.find(m => m.map?.name === 'inherited').map.params.title, 'fallback');
+    const reloaded = createModel(declaration);
+    update(reloaded, reloaded.children[1], { title: 'B2' });
+    assert.equal(drawn.at(-1), 'B2:fixed');
+    for (const detachedRoot of [inherited, subgroup]) {
+      vm.runInNewContext(context.generateModelJS(detachedRoot, version), { window: capture });
+      const detached = capture.Models.createModelGroup();
+      const detachedMap = detached.materials.find(m => m.map?.name === 'inherited').map;
+      assert.equal(detachedMap.params.title, 'parent2');
+      assert.equal(detachedMap.bindings, undefined);
+      createModel(detached);
+      assert.equal(drawn.at(-1), 'parent2:fixed');
+    }
+    vm.runInNewContext(context.generateModelJS(a, version), { window: capture });
+    const detachedLocal = capture.Models.createModelGroup();
+    const localMap = detachedLocal.materials.find(m => m.map?.name === 'local').map;
+    assert.equal(localMap.params.title, 'fallback');
+    assert.equal(localMap.params.extra, 'parent2');
+    assert.equal(localMap.bindings.title, 'groups.item.title');
+    assert.equal(localMap.bindings.extra, undefined);
+    const localInstance = createModel(detachedLocal);
+    update(localInstance, localInstance, { title: 'A3' });
+    assert.equal(drawn.at(-1), 'A3:fixed');
+  }
+  assert.equal(model.materials[0].map.params.title, 'fallback');
+});
+
+test('texture application failure rolls back committed parameters, geometry, material and transforms', (t) => {
+  context.document = { createElement: () => ({ getContext: () => ({ fillRect() {}, fillText() {} }) }) };
+  t.after(() => { delete context.document; });
+  vm.runInContext(fs.readFileSync(path.join(root, 'models/procedural-texture.js'), 'utf8'), context);
+  const rootGroup = context.Models.createDevice();
+  const box = rootGroup.children[0];
+  const { update } = context.PureJS3DGroups;
+  box.userData.pureJS3DExpressions = {
+    'position.x': 'groups.device.title === "changed" ? 7 : 0',
+    'geometry.width': 'groups.device.title === "changed" ? 6 : 4'
+  };
+  const invalid = context.createGeometry('BoxGeometry');
+  invalid.geometry.deleteAttribute('uv');
+  rootGroup.add(invalid);
+  const before = {
+    geometry: box.geometry, material: box.material,
+    faces: box.userData.pureJS3DBoxFaceTextures,
+    position: box.position.x, matrix: box.matrix.clone()
+  };
+  assert.throws(() => update(rootGroup, rootGroup, { title: 'changed' }), /缺少 UV/);
+  assert.equal(rootGroup.userData.pureJS3DParameters.params.title.value, '设备 A01');
+  assert.equal(box.geometry, before.geometry);
+  assert.equal(box.material, before.material);
+  assert.equal(box.userData.pureJS3DBoxFaceTextures, before.faces);
+  assert.equal(box.position.x, before.position);
+  assert.ok(box.matrix.equals(before.matrix));
+  rootGroup.remove(invalid);
+  update(rootGroup, rootGroup, { title: 'changed' });
+  assert.equal(box.geometry.parameters.width, 6);
+  assert.equal(box.position.x, 7);
+});
 
 test('texture inheritance isolates shared materials and restores the closest remaining source', (t) => {
   t.mock.method(THREE.TextureLoader.prototype, 'load', url => new THREE.Texture({ src: url }));
@@ -506,6 +914,7 @@ for (const version of ['standard', 'standalone']) {
     const group = context.Models.createParameterGroups();
     const shape = group.children[1].children[0];
     shape.userData.pureJS3DAnimations = [partAnimation()];
+    assert.doesNotMatch(context.generateModelJS(group.children[0], version), /PureJS3DAnimations/);
     for (const [kind, source] of [
       ['group', context.generateModelJS(group, version)],
       ['shape', context.generateModelJS(shape, version)]
@@ -515,9 +924,9 @@ for (const version of ['standard', 'standalone']) {
       if (version === 'standard') {
         assert.doesNotMatch(source, /installPureJS3D|new THREE.ObjectLoader/);
         assert.throws(() => vm.runInContext(source, host), /标准版模型需要/);
-        for (const file of ['animation-runtime.js', 'group-runtime.js']) {
-          vm.runInContext(fs.readFileSync(path.join(root, file), 'utf8'), host);
-        }
+        vm.runInContext(fs.readFileSync(path.join(root, 'group-runtime.js'), 'utf8'), host);
+        assert.throws(() => vm.runInContext(source, host), /animation-runtime\.js/);
+        vm.runInContext(fs.readFileSync(path.join(root, 'animation-runtime.js'), 'utf8'), host);
       }
       vm.runInContext(source, host);
       let target = host.Models.createModelGroup();
@@ -537,6 +946,85 @@ for (const version of ['standard', 'standalone']) {
     }
   });
 }
+
+test('shared functions survive session, grouping with same-name helpers and repeated JS export', () => {
+  const { createModel, update } = context.PureJS3DGroups;
+  function offset(groups) { return scaleValue(groups.part.size); }
+  function motion(elapsed) { return { self: { position: [scaleValue(elapsed), 0, 0] } }; }
+  function part(scaleValue) {
+    return createModel({
+      functions: { scaleValue, offset, motion },
+      materials: [], geometries: [],
+      object: {
+        uuid: 'root', type: 'Group',
+        userData: {
+          pureJS3DGroup: 1,
+          pureJS3DParameters: { id: 'part', params: { size: { type: 'number', value: 2 } } }
+        },
+        children: [{
+          uuid: 'moving', type: 'Group',
+          userData: {
+            pureJS3DGroup: 1,
+            pureJS3DExpressions: { 'position.x': offset, 'position.y': offset },
+            pureJS3DAnimations: [{
+              name: 'move', type: 'parametric', params: {}, targets: { self: [] }, compute: 'motion'
+            }]
+          }
+        }]
+      }
+    });
+  }
+  const rootGroup = new THREE.Group();
+  rootGroup.userData.pureJS3DGroup = 1;
+  rootGroup.add(part(value => value * 2), part(value => value * 3));
+  const [snapshot] = context.serializeModelRoots([rootGroup], true);
+  assert.equal(snapshot.functionLibraries.length, 2);
+  let restored = createModel(JSON.parse(JSON.stringify(snapshot)));
+  for (const version of ['standard', 'standalone']) {
+    const source = context.generateModelJS(restored, version);
+    assert.equal(source.match(/function offset\(/g).length, 2);
+    vm.runInContext(source, context);
+    restored = context.Models.createModelGroup();
+    for (const [index, group] of restored.children.entries()) {
+      const factor = index + 2;
+      update(restored, group, { size: 4 });
+      const target = group.children[0];
+      assert.equal(target.position.y, 4 * factor);
+      const player = context.PureJS3DAnimations.createPlayer(target);
+      player.play('move');
+      player.update(1);
+      assert.equal(target.position.x, 5 * factor);
+      player.stop();
+      assert.equal(target.position.x, 4 * factor);
+    }
+  }
+});
+
+test('function references reject missing registrations, unsupported programs and unavailable closures', () => {
+  const { createModel } = context.PureJS3DGroups;
+  const expression = { 'position.x': () => 3 };
+  const model = {
+    materials: [], geometries: [],
+    object: { uuid: 'g', type: 'Group', userData: { pureJS3DGroup: 1, pureJS3DExpressions: expression } }
+  };
+  assert.throws(() => createModel(model), /未注册/);
+  const localOffset = 7;
+  for (const [fn, message] of [
+    [async () => 2, /同步函数/],
+    [Math.sin, /独立编译/],
+    [() => localOffset, /localOffset/]
+  ]) {
+    expression['position.x'] = fn;
+    assert.throws(() => createModel({ ...model, functions: { calculate: fn } }), message);
+  }
+  delete model.object.userData.pureJS3DExpressions;
+  model.object.userData.pureJS3DTexture = { type: 'canvas', name: 'missing', draw: 'notFound' };
+  assert.throws(() => createModel(model), /旧节点贴图/);
+  model.materials.push({ uuid: 'paint', type: 'MeshStandardMaterial', map: model.object.userData.pureJS3DTexture });
+  delete model.object.userData.pureJS3DTexture;
+  model.object.material = 'paint';
+  assert.throws(() => createModel(model), /找不到公共函数 notFound/);
+});
 
 test('parameterized animations on parts survive export and parameter updates', () => {
   vm.runInContext(fs.readFileSync(path.join(root, 'models/parameter-groups.js'), 'utf8'), context);

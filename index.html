@@ -85,6 +85,14 @@
         border-radius: 4px;
       }
       #hierarchy button[aria-pressed="true"] { background: #2563eb; }
+      .hierarchy-row { display: flex; align-items: center; }
+      #hierarchy .hierarchy-expand, .hierarchy-spacer {
+        flex: 0 0 24px;
+        width: 24px;
+        padding: 5px 0;
+        text-align: center;
+      }
+      #hierarchy .hierarchy-select { flex: 1 1 auto; width: auto; min-width: 0; }
       .drawer-toggle {
         position: absolute;
         z-index: 3;
@@ -427,8 +435,9 @@
         if (!window.PureJS3DAnimations || typeof installPureJS3DAnimations !== 'function') {
           throw new Error('缺少本地动画播放器，请确认 animation-runtime.js 文件存在。');
         }
-        if (window.PureJS3DGroups?.boxFaceVersion !== 2 || typeof installPureJS3DGroups !== 'function') {
-          throw new Error('缺少模型组参数运行时，请确认 group-runtime.js 文件存在。');
+        if (window.PureJS3DGroups?.version !== 4 || window.PureJS3DGroups.textureBindingVersion !== 1 ||
+            typeof installPureJS3DGroups !== 'function') {
+          throw new Error('请加载第 4 版模型运行时 group-runtime.js。');
         }
         const { THREE, OrbitControls, TransformControls } = window.ThreeEditorVendor;
         window.THREE = THREE;
@@ -711,10 +720,12 @@
         let nextGroupId = 1;
         const selectionHelpers = new Map();
         const hierarchyRows = new Map();
+        const hierarchyBranches = new Map();
+        const collapsedHierarchy = new WeakSet();
         const undoStack = [];
         const redoStack = [];
         const historyLimit = 50;
-        const sessionKey = 'pureJS3D.session.v2';
+        const sessionKey = 'pureJS3D.session.v4';
         let sessionBlocked = false;
         let sessionRestoring = true;
 
@@ -850,7 +861,7 @@
         }
 
         const { readOrigin, setModelOrigin, hasTransformExpressions,
-          textureOwner, setTexture, setBoxFaceTexture, applyTextures, baseMaterial } = window.PureJS3DGroups;
+          textureOwner, setTexture, setBoxFaceTexture, applyTextures, baseMaterial, canvasMap } = window.PureJS3DGroups;
 
         function showOriginError(message = '') {
           originError.textContent = message;
@@ -1033,13 +1044,29 @@
           return false;
         }
 
+        function setHierarchyExpanded(object, expanded) {
+          if (expanded) collapsedHierarchy.delete(object);
+          else collapsedHierarchy.add(object);
+          const branch = hierarchyBranches.get(object);
+          if (!branch) return;
+          branch.children.hidden = !expanded;
+          branch.toggle.setAttribute('aria-expanded', String(expanded));
+          const label = `${expanded ? '收起' : '展开'} ${branch.label}`;
+          branch.toggle.setAttribute('aria-label', label);
+          branch.toggle.title = label;
+          branch.toggle.textContent = expanded ? '▾' : '▸';
+        }
+
         function renderHierarchy() {
           const appendItems = (objects, list) => {
             for (const object of objects) {
               if (!isSelectable(object)) continue;
               const item = document.createElement('li');
+              const heading = document.createElement('div');
+              heading.className = 'hierarchy-row';
               const row = document.createElement('button');
               row.type = 'button';
+              row.className = 'hierarchy-select';
               row.dataset.objectUuid = object.uuid;
               const type = object.isMesh ? '基础几何体' : '组';
               row.textContent = `[${type}] ${object.name || type}`;
@@ -1049,17 +1076,32 @@
                 selectObject(object, event.shiftKey || event.metaKey || event.ctrlKey);
               });
               hierarchyRows.set(object, row);
-              item.append(row);
               if (object.children.some(isSelectable)) {
                 const children = document.createElement('ul');
+                const toggle = document.createElement('button');
+                toggle.type = 'button';
+                toggle.className = 'hierarchy-expand';
+                children.id = `hierarchy-children-${object.uuid}`;
+                toggle.setAttribute('aria-controls', children.id);
+                toggle.addEventListener('click', () => setHierarchyExpanded(object, children.hidden));
+                hierarchyBranches.set(object, { toggle, children, label: row.textContent });
+                setHierarchyExpanded(object, !collapsedHierarchy.has(object));
+                heading.append(toggle, row);
                 appendItems(object.children, children);
-                item.append(children);
+                item.append(heading, children);
+              } else {
+                const spacer = document.createElement('span');
+                spacer.className = 'hierarchy-spacer';
+                spacer.setAttribute('aria-hidden', 'true');
+                heading.append(spacer, row);
+                item.append(heading);
               }
               list.append(item);
             }
           };
           hierarchyItems.replaceChildren();
           hierarchyRows.clear();
+          hierarchyBranches.clear();
           appendItems(modelRoots, hierarchyItems);
         }
 
@@ -1070,6 +1112,11 @@
           if (parts.length) objects = [parts[parts.length - 1]];
           selectedObjects.clear();
           for (const object of objects) selectedObjects.add(object);
+          for (const object of selectedObjects) {
+            for (let parent = object.parent; parent && parent !== scene; parent = parent.parent) {
+              if (collapsedHierarchy.has(parent)) setHierarchyExpanded(parent, true);
+            }
+          }
           selectedObject = selectedObjects.size === 1 ? [...selectedObjects][0] : null;
           updateOrbitCenter();
           const transformLocked = hasTransformExpressions(selectedObject);
@@ -1157,7 +1204,7 @@
           const button = document.createElement('button');
           button.type = 'button';
           button.dataset.geometry = type;
-          button.textContent = `${name} · ${type}`;
+          button.textContent = `${name} · ${type.replace(/Geometry$/, '')}`;
           geometryMenu.append(button);
         }
 
@@ -1396,38 +1443,162 @@
               }
             }
             const { object, ...resources } = snapshot;
-            return { object, ...resources, drawRanges };
+            const model = { object, ...resources, drawRanges };
+            return forSession ? packModel(model) : model;
           });
         }
 
-        function exportRuntime(version) {
+        function packModel(snapshot) {
+          const { object, materials = [], geometries = [], drawRanges, functionLibraries, textures, images } =
+            window.PureJS3DGroups.packFunctions(snapshot);
+          if (textures?.length || images?.length) throw new Error('请将贴图直接声明在材质的 map 中。');
+          const ranges = new Map(drawRanges.map(([id, start, count]) => [id, [start, count]]));
+          const geometryById = new Map(geometries.map(geometry => [geometry.uuid, geometry]));
+          const materialById = new Map(materials.map(material => [material.uuid, material]));
+          const variants = new Map();
+          const isPrimitive = geometry => Object.hasOwn(window.PureJS3DGroups.primitives, geometry.type);
+          const result = { materials: [], geometries: geometries.filter(geometry => !isPrimitive(geometry)), object };
+          if (functionLibraries) result.functionLibraries = functionLibraries;
+
+          // Shared base materials can have different node overrides. Reuse only identical variants.
+          function materialId(id, map, bindings) {
+            const key = JSON.stringify([id, map, bindings]);
+            if (variants.has(key)) return variants.get(key);
+            const material = id ? { ...materialById.get(id) } : { type: 'MeshStandardMaterial' };
+            material.uuid = `material${result.materials.length + 1}`;
+            if (map != null) material.map = map;
+            if (bindings) material.bindings = bindings;
+            result.materials.push(material);
+            variants.set(key, material.uuid);
+            return material.uuid;
+          }
+
+          function visit(node) {
+            const data = node.userData;
+            const map = data.pureJS3DTexture;
+            const faces = data.pureJS3DBoxFaceTextures;
+            const bindings = data.pureJS3DMaterialBindings;
+            if (node.type === 'Group') {
+              if (map !== undefined) node.material = materialId(null, map);
+            } else {
+              let geometry = geometryById.get(node.geometry);
+              if (ranges.has(node.geometry)) geometry.drawRange = ranges.get(node.geometry);
+              if (isPrimitive(geometry)) {
+                const { uuid, metadata, ...inline } = geometry;
+                geometry = inline;
+                node.geometry = inline;
+              }
+              for (const [path, source] of Object.entries(data.pureJS3DExpressions ?? {})) {
+                if (!path.startsWith('geometry.')) continue;
+                (geometry.bindings ??= {})[path.slice(9)] = source;
+                delete data.pureJS3DExpressions[path];
+              }
+              if (!Object.keys(data.pureJS3DExpressions ?? {}).length) delete data.pureJS3DExpressions;
+              if (Array.isArray(node.material)) {
+                if (data.pureJS3DBoxFaceSingleMaterial) {
+                  node.singleMaterial = true;
+                  node.defaultMaterial = materialId(node.material[0], map, bindings?.[0]);
+                } else if (map !== undefined) {
+                  node.defaultMaterial = materialId(null, map);
+                }
+                node.material = node.material.map((id, index) =>
+                  materialId(id, faces?.[index], bindings?.[bindings.length === 1 ? 0 : index]));
+              } else {
+                node.material = materialId(node.material, map, bindings?.[0]);
+              }
+            }
+            delete data.pureJS3DTexture;
+            delete data.pureJS3DBoxFaceTextures;
+            delete data.pureJS3DBoxFaceSingleMaterial;
+            delete data.pureJS3DMaterialBindings;
+            for (const child of node.children ?? []) visit(child);
+          }
+          visit(object);
+          return result;
+        }
+
+        function exportRuntime(version, { animations, functions }) {
           if (version === 'standalone') {
-            return `  (${installPureJS3DAnimations.toString()})(window);\n  (${installPureJS3DGroups.toString()})(window);\n`;
+            const player = animations ? `  (${installPureJS3DAnimations.toString()})(window);\n` : '';
+            return player + `  (${installPureJS3DGroups.toString()})(window);\n`;
           }
           if (version !== 'standard') throw new Error('导出版本无效。');
-          return `  if (window.PureJS3DGroups?.boxFaceVersion !== 2 || !window.PureJS3DAnimations?.parametricVersion) {\n` +
-            `    throw new Error('标准版模型需要先加载配套的 animation-runtime.js 和 group-runtime.js。');\n  }\n`;
+          const player = animations ? ` || !window.PureJS3DAnimations?.${functions ? 'functionVersion' : 'parametricVersion'}` : '';
+          const scripts = animations ? 'animation-runtime.js 和 group-runtime.js' : 'group-runtime.js';
+          return `  if (window.PureJS3DGroups?.version !== 4 || window.PureJS3DGroups.textureBindingVersion !== 1${player}) {\n` +
+            `    throw new Error('标准版模型需要先加载配套的 ${scripts}。');\n  }\n`;
         }
 
         function generateModelJS(root, version = 'standalone') {
+          // A detached shape keeps the resolved drawing inputs, not references to its former ancestors.
+          function detachTextureInputs(data, owner, keepLocal = true) {
+            const detach = texture => {
+              if (!texture?.bindings) return texture;
+              const { bindings, ...resolved } = texture;
+              const id = keepLocal && data.pureJS3DParameters?.id;
+              const local = Object.entries(bindings).filter(([, path]) => id && path.startsWith(`groups.${id}.`));
+              const removed = Object.entries(bindings).filter(([key]) => !local.some(([name]) => name === key));
+              if (removed.length) {
+                const values = window.PureJS3DGroups.textureParamsAt(owner, texture);
+                resolved.params = { ...texture.params, ...Object.fromEntries(removed.map(([key]) => [key, values[key]])) };
+              }
+              if (local.length) resolved.bindings = Object.fromEntries(local);
+              return resolved;
+            };
+            if (data.pureJS3DTexture) data.pureJS3DTexture = detach(data.pureJS3DTexture);
+            if (data.pureJS3DBoxFaceTextures) {
+              data.pureJS3DBoxFaceTextures = data.pureJS3DBoxFaceTextures.map(detach);
+            }
+          }
+          function detachRoot(data) {
+            if (root.isMesh) detachTextureInputs(data, root);
+            if (root.isMesh && !data.pureJS3DParameters) {
+              delete data.pureJS3DExpressions;
+              delete data.pureJS3DMaterialBindings;
+            } else if (data.pureJS3DExpressions) {
+              data.pureJS3DExpressions = Object.fromEntries(Object.entries(data.pureJS3DExpressions)
+                .filter(([key]) => key.startsWith('geometry.')));
+              if (!Object.keys(data.pureJS3DExpressions).length) delete data.pureJS3DExpressions;
+            }
+          }
           try {
             const copy = root.clone(true);
-            delete copy.userData.pureJS3DExpressions;
+            detachRoot(copy.userData);
             window.PureJS3DGroups.apply(copy);
           } catch (error) {
             throw new Error(`无法导出组参数：${error instanceof Error ? error.message : String(error)}`);
           }
           const [model] = serializeModelRoots([root]);
-          model.object.matrix = new THREE.Matrix4().toArray();
-          delete model.object.userData.pureJS3DExpressions;
-          const data = JSON.stringify(model, (key, value) => {
-            if (typeof value === 'number' && !Number.isFinite(value)) {
-              throw new Error(`模型组包含无效数字（${key}），无法导出。`);
-            }
-            return value;
-          });
+          if (root.userData.pureJS3DTexture === undefined && model.object.userData.pureJS3DTexture?.bindings) {
+            const inherited = { pureJS3DTexture: model.object.userData.pureJS3DTexture };
+            detachTextureInputs(inherited, textureOwner(root), false);
+            model.object.userData.pureJS3DTexture = inherited.pureJS3DTexture;
+          }
+          detachRoot(model.object.userData);
+          const identity = new THREE.Matrix4().elements;
+          model.object.matrix = identity;
+          const features = { animations: false, functions: false };
+          function compactNode(node) {
+            const data = node.userData;
+            if (data.pureJS3DAnimations?.length) features.animations = true;
+            else if (Array.isArray(data.pureJS3DAnimations)) delete data.pureJS3DAnimations;
+            if (node.layers === 1) delete node.layers;
+            if (node.up?.[0] === 0 && node.up[1] === 1 && node.up[2] === 0) delete node.up;
+            if (node.matrixAutoUpdate !== false && node.matrix?.every((v, i) => v === identity[i])) delete node.matrix;
+            for (const child of node.children ?? []) compactNode(child);
+          }
+          compactNode(model.object);
+          for (const geometry of model.geometries ?? []) delete geometry.metadata;
+          const { functionLibraries = [], ...data } = packModel(model);
+          features.functions = functionLibraries.length > 0;
+          const names = functionLibraries.map((_, i) => functionLibraries.length === 1 ? 'functions' : `functions${i}`);
+          const definitions = functionLibraries.map((library, i) =>
+            `  const ${names[i]} = ${window.PureJS3DGroups.librarySource(library)};\n`).join('');
           const format = (value, depth) => {
             if (value === null || typeof value !== 'object') return JSON.stringify(value);
+            if (typeof value.pureJS3DFunction === 'string' && Number.isInteger(value.library)) {
+              return `${names[value.library]}[${JSON.stringify(value.pureJS3DFunction)}]`;
+            }
             if (Array.isArray(value)) {
               if (!value.length || value.every((item) => item === null || typeof item !== 'object')) {
                 return JSON.stringify(value);
@@ -1438,15 +1609,25 @@
             const entries = Object.entries(value);
             if (!entries.length) return '{}';
             const indent = '  '.repeat(depth + 1);
-            return `{\n${indent}${entries.map(([key, item]) =>
+            const fields = entries.map(([key, item]) =>
               `${key === '__proto__' ? '["__proto__"]' : JSON.stringify(key)}: ${format(item, depth + 1)}`
-            ).join(`,\n${indent}`)}\n${'  '.repeat(depth)}}`;
+            );
+            if (depth === 1) {
+              fields.unshift(!names.length ? 'functions: {}' : names.length === 1 ? 'functions' : `functions: [${names.join(', ')}]`);
+            }
+            return `{\n${indent}${fields.join(`,\n${indent}`)}\n${'  '.repeat(depth)}}`;
           };
-          const source = format(JSON.parse(data), 1);
-          return `(function () {\n  const model = ${source};\n` +
-            exportRuntime(version) + `  window.Models = window.Models || {};\n` +
-            `  window.Models.createModelGroup = (params) => window.PureJS3DGroups.createModel(model, params);\n` +
-            `})();\n`;
+          const json = JSON.stringify(data, (key, value) => {
+            if (typeof value === 'number' && !Number.isFinite(value)) {
+              throw new Error(`模型组包含无效数字（${key}），无法导出。`);
+            }
+            return value;
+          });
+          const source = format(JSON.parse(json), 1);
+          return `{\n${definitions}  const model = ${source};\n\n` +
+            exportRuntime(version, features) + `  window.Models ??= {};\n` +
+            `  window.Models.createModelGroup = (params) =>\n` +
+            `    window.PureJS3DGroups.createModel(model, params);\n}\n`;
         }
 
         exportModelButton.addEventListener('click', () => {
@@ -1839,15 +2020,18 @@
         function showTexture() {
           const owner = textureOwner(selectedObject);
           const own = owner && owner === selectedObject;
-          textureUpload.disabled = readingTexture;
+          const definition = owner?.userData.pureJS3DTexture;
+          const procedural = Boolean(canvasMap(definition));
+          textureUpload.disabled = readingTexture || procedural;
           textureUpload.textContent = readingTexture ? '读取中…' : own ? '替换贴图' : '上传贴图';
-          textureRemove.disabled = readingTexture || !own;
+          textureRemove.disabled = readingTexture || !own || procedural;
           const materials = Array.isArray(selectedObject?.material) ? selectedObject.material : [selectedObject?.material];
           const nativeMap = !own && materials.length && materials.every(item => baseMaterial(item)?.map);
           textureStatus.textContent = nativeMap ? '使用原材质贴图' :
+            procedural ? `程序化纹理：${definition.name}（只读）` :
             !owner ? '未设置贴图' : own ? '本级贴图' : `继承自：${owner.name || owner.type}`;
-          texturePreview.hidden = !owner || nativeMap;
-          if (owner && !nativeMap) texturePreview.src = owner.userData.pureJS3DTexture;
+          texturePreview.hidden = !owner || nativeMap || procedural;
+          if (!texturePreview.hidden) texturePreview.src = definition;
           else texturePreview.removeAttribute('src');
           boxFaceTextures.hidden = !canEditBoxFaces(selectedObject);
           boxFaceFields.replaceChildren();
@@ -1857,6 +2041,13 @@
               row.className = 'animation-actions';
               const label = document.createElement('span');
               label.textContent = name;
+              const face = selectedObject.userData.pureJS3DBoxFaceTextures?.[index];
+              if (canvasMap(face ?? definition)) {
+                label.textContent += ` · 程序化纹理：${face?.name ?? definition.name}（只读）`;
+                row.append(label);
+                boxFaceFields.append(row);
+                return;
+              }
               const upload = document.createElement('button');
               upload.type = 'button';
               upload.textContent = selectedObject.userData.pureJS3DBoxFaceTextures?.[index] ? '替换' : '上传';
@@ -1942,7 +2133,6 @@
             selectTab(drawerTabs[0]);
           }
           if (!selectedObject) return;
-          const group = isModelGroup(selectedObject);
           const type = selectedObject.isMesh ? '基础几何体' : '组';
           parameterTitle.textContent = selectedObject.name || type;
           removeModelButton.textContent = `移除${type}`;
@@ -1980,8 +2170,7 @@
           } else {
             geometryFields.textContent = mesh.isMesh ? '此几何体没有可编辑的基础参数。' : '组没有基础几何参数。';
           }
-          const groupParameters = group ? selectedObject.userData.pureJS3DParameters : null;
-          const entries = Object.entries(groupParameters?.params || {});
+          const entries = Object.entries(selectedObject.userData.pureJS3DParameters?.params || {});
           if (entries.length) {
             renderParameterFields(customFields, entries);
           } else {
@@ -1995,7 +2184,7 @@
             const title = document.createElement('span');
             title.textContent = descriptor.label || key;
             const input = document.createElement('input');
-            input.type = descriptor.type;
+            input.type = descriptor.type === 'string' ? 'text' : descriptor.type;
             input.name = key;
             if (geometry) input.disabled = Object.hasOwn(mesh.userData.pureJS3DExpressions ?? {}, `geometry.${key}`);
             const currentValue = () => geometry ? mesh.geometry.parameters?.[key] ?? descriptor.value
@@ -2005,10 +2194,10 @@
               else input.value = currentValue();
             };
             resetInput();
+            if (geometry || descriptor.type === 'string') input.addEventListener('keydown', (event) => {
+              if (event.key === 'Enter' && !event.isComposing) input.blur();
+            });
             if (descriptor.type === 'number') {
-              if (geometry) input.addEventListener('keydown', (event) => {
-                if (event.key === 'Enter') input.blur();
-              });
               input.step = descriptor.step === undefined ? 'any' : String(descriptor.step);
               if (descriptor.min !== undefined) input.min = String(descriptor.min);
               if (descriptor.max !== undefined) input.max = String(descriptor.max);
@@ -2027,9 +2216,10 @@
                   window.PureJS3DGroups.changeGeometry(mesh, geometry.type, { [key]: value });
                 } else {
                   const root = modelRoots.find((candidate) => containsObject(candidate, selectedObject));
-                  if (!root) throw new Error('参数组已不在场景中。');
+                  if (!root) throw new Error('参数节点已不在场景中。');
                   window.PureJS3DGroups.update(root, selectedObject, { [key]: value });
                   root.updateWorldMatrix(true, true);
+                  showTexture();
                 }
                 recordHistory(before);
               } catch (error) {
@@ -2158,7 +2348,7 @@
           if (sessionBlocked || sessionRestoring) return;
           try {
             const data = {
-              version: 2,
+              version: 4,
               roots: serializeModelRoots(modelRoots, true),
               nextInstanceId, nextGroupId
             };
@@ -2181,7 +2371,7 @@
             stored = sessionStorage.getItem(sessionKey);
             if (!stored) return;
             const data = JSON.parse(stored);
-            if (data.version !== 2 || !Array.isArray(data.roots) ||
+            if (data.version !== 4 || !Array.isArray(data.roots) ||
                 !Number.isSafeInteger(data.nextInstanceId) || data.nextInstanceId < 1 ||
                 !Number.isSafeInteger(data.nextGroupId) || data.nextGroupId < 1) {
               throw new Error('保存的数据格式无效。');

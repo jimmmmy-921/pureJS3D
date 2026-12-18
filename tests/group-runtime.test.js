@@ -12,12 +12,12 @@ host.THREE = host.ThreeEditorVendor.THREE;
 vm.runInContext(fs.readFileSync(path.join(root, 'group-runtime.js'), 'utf8'), host);
 const { THREE, PureJS3DGroups: groups } = host;
 
-test('runtime upgrades a previous standalone-only Box face implementation', () => {
+test('runtime rejects incompatible v2 installations', () => {
   const legacy = { version: 2, setBoxFaceTexture() {} };
   const target = { THREE, PureJS3DGroups: legacy };
-  host.installPureJS3DGroups(target);
-  assert.notEqual(target.PureJS3DGroups, legacy);
-  assert.equal(target.PureJS3DGroups.boxFaceVersion, 2);
+  assert.throws(() => host.installPureJS3DGroups(target), /不兼容/);
+  assert.equal(target.PureJS3DGroups, legacy);
+  assert.throws(() => host.installPureJS3DGroups({ THREE, PureJS3DGroups: { version: 4 } }), /不兼容/);
 });
 
 function fixture() {

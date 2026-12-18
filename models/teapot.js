@@ -1,7 +1,6 @@
-(function () {
-  window.Models = window.Models || {};
-
+{
   const model = {
+    functions: {},
     "object": {
       "uuid": "node-1",
       "type": "Group",
@@ -290,5 +289,7 @@
     ]
   };
 
-  window.Models.createTeapot = (params) => window.PureJS3DGroups.createModel(model, params);
-})();
+  window.Models ??= {};
+  window.Models.createTeapot = (params) =>
+    window.PureJS3DGroups.createModel(model, params);
+}

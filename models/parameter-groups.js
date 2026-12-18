@@ -1,7 +1,11 @@
-(function () {
-  window.Models = window.Models || {};
-
+{
   const model = {
+    functions: {},
+    materials: [
+      { uuid: 'box-material', type: 'MeshStandardMaterial', color: 0x3b82f6 },
+      { uuid: 'sphere-material', type: 'MeshStandardMaterial', color: 0xf97316 }
+    ],
+    geometries: [],
     object: {
       uuid: 'outer',
       type: 'Group',
@@ -21,13 +25,15 @@
           uuid: 'box',
           type: 'Mesh',
           name: '方块',
-          geometry: 'box-geometry',
+          geometry: {
+            type: 'BoxGeometry', width: 1, height: 1, depth: 1,
+            bindings: { width: 'groups.outer.size' }
+          },
           material: 'box-material',
           userData: {
             pureJS3DShape: 1,
             pureJS3DExpressions: {
-              'position.x': '-groups.outer.width / 2',
-              'geometry.width': 'groups.outer.size'
+              'position.x': '-groups.outer.width / 2'
             }
           }
         },
@@ -47,29 +53,25 @@
               uuid: 'sphere',
               type: 'Mesh',
               name: '球体',
-              geometry: 'sphere-geometry',
+              geometry: {
+                type: 'SphereGeometry', radius: 0.5, widthSegments: 24, heightSegments: 16,
+                bindings: { radius: 'groups.outer.size / 2' }
+              },
               material: 'sphere-material',
               userData: {
                 pureJS3DShape: 1,
                 pureJS3DExpressions: {
-                  'position.x': 'groups.outer.width / 2 + groups.inner.offset',
-                  'geometry.radius': 'groups.outer.size / 2'
+                  'position.x': 'groups.outer.width / 2 + groups.inner.offset'
                 }
               }
             }
           ]
         }
       ]
-    },
-    geometries: [
-      { uuid: 'box-geometry', type: 'BoxGeometry', width: 1, height: 1, depth: 1 },
-      { uuid: 'sphere-geometry', type: 'SphereGeometry', radius: 0.5, widthSegments: 24, heightSegments: 16 }
-    ],
-    materials: [
-      { uuid: 'box-material', type: 'MeshStandardMaterial', color: 0x3b82f6 },
-      { uuid: 'sphere-material', type: 'MeshStandardMaterial', color: 0xf97316 }
-    ]
+    }
   };
 
-  window.Models.createParameterGroups = (params) => window.PureJS3DGroups.createModel(model, params);
-})();
+  window.Models ??= {};
+  window.Models.createParameterGroups = (params) =>
+    window.PureJS3DGroups.createModel(model, params);
+}

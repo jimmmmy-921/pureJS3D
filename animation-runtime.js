@@ -1,10 +1,16 @@
 function installPureJS3DAnimations(host) {
   if (host.PureJS3DAnimations) {
     if (host.PureJS3DAnimations.version !== 1) throw new Error('不兼容的动画播放器版本。');
-    if (host.PureJS3DAnimations.parametricVersion === 1) return;
+    if (host.PureJS3DAnimations.functionVersion === 1) return;
   }
 
   const players = new WeakMap();
+  function animationProgram(animation) {
+    return animation.compute === undefined
+      ? new Function('elapsed', 'p', animation.source)
+      : host.PureJS3DGroups.resolveFunction(animation.compute);
+  }
+
   function validate(animations) {
     if (!Array.isArray(animations)) throw new Error('动画数据必须是数组。');
     const names = new Set();
@@ -16,7 +22,8 @@ function installPureJS3DAnimations(host) {
       }
       names.add(animation.name);
       if (animation.type === 'parametric') {
-        if (typeof animation.source !== 'string' || !animation.source.trim() ||
+        if ((animation.compute === undefined ? typeof animation.source !== 'string' || !animation.source.trim()
+              : animation.source !== undefined) ||
             !animation.params || typeof animation.params !== 'object' || Array.isArray(animation.params) ||
             !animation.targets || typeof animation.targets !== 'object' || Array.isArray(animation.targets) ||
             !Object.keys(animation.targets).length ||
@@ -24,7 +31,7 @@ function installPureJS3DAnimations(host) {
               (!Number.isFinite(animation.duration) || animation.duration <= 0))) {
           throw new Error(`动画“${animation.name}”的参数、目标、函数或周期无效。`);
         }
-        new Function('elapsed', 'p', animation.source);
+        animationProgram(animation);
         const params = Object.fromEntries(Object.entries(animation.params).map(([key, descriptor]) => {
           if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor) ||
               (descriptor.label !== undefined && typeof descriptor.label !== 'string')) {
@@ -54,7 +61,9 @@ function installPureJS3DAnimations(host) {
           }
           return [key, [...path]];
         }));
-        const result = { name: animation.name, type: 'parametric', params, targets, source: animation.source };
+        const result = { name: animation.name, type: 'parametric', params, targets };
+        if (animation.compute !== undefined) result.compute = animation.compute;
+        else result.source = animation.source;
         if (animation.duration !== undefined) result.duration = animation.duration;
         if (animation.loop !== undefined) result.loop = animation.loop;
         return result;
@@ -304,7 +313,7 @@ function installPureJS3DAnimations(host) {
           const targets = resolveTargets(animation);
           parametric = {
             targets,
-            program: new Function('elapsed', 'p', animation.source),
+            program: animationProgram(animation),
             values: Object.fromEntries(Object.entries(animation.params).map(([key, value]) => [key, value.value]))
           };
           active = animation;
@@ -413,7 +422,7 @@ function installPureJS3DAnimations(host) {
     return player;
   }
 
-  host.PureJS3DAnimations = { version: 1, playbackModesVersion: 1, parametricVersion: 1, validate, createPlayer };
+  host.PureJS3DAnimations = { version: 1, playbackModesVersion: 1, parametricVersion: 1, functionVersion: 1, validate, createPlayer };
 }
 
 installPureJS3DAnimations(window);
