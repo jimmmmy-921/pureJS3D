@@ -48,14 +48,13 @@ test('added geometries are independently selectable mesh leaves across snapshots
   context.instances = [];
   context.registryScripts = new WeakMap();
   context.animationPreview = null;
-  for (const [kind, type] of [
-    ['box', 'BoxGeometry'], ['sphere', 'SphereGeometry'], ['tetrahedron', 'TetrahedronGeometry'],
-    ['cube', 'BoxGeometry'], ['octahedron', 'OctahedronGeometry'],
-    ['dodecahedron', 'DodecahedronGeometry'], ['icosahedron', 'IcosahedronGeometry']
-  ]) {
-    const object3D = context.createGeometry(kind);
+  const { primitives, changeGeometry, geometryInfo } = context.PureJS3DGroups;
+  for (const type of Object.keys(primitives)) {
+    const object3D = context.createGeometry(type);
     assert.equal(object3D.geometry.type, type);
-    assert.notEqual(object3D.geometry, context.createGeometry(kind).geometry);
+    assert.notEqual(object3D.geometry, context.createGeometry(type).geometry);
+    const key = Object.keys(object3D.geometry.parameters)[0];
+    changeGeometry(object3D, type, { [key]: 0.75 });
     const snapshot = context.serializeModelRoots([object3D], true)[0];
     vm.runInContext(context.generateModelGroupJS([object3D]), context);
     for (const shape of [object3D, new THREE.ObjectLoader().parse(snapshot.snapshot),
@@ -64,6 +63,10 @@ test('added geometries are independently selectable mesh leaves across snapshots
       assert.equal(shape.children.length, 0);
       assert.equal(context.isSelectable(shape), true);
       assert.equal(context.isModelPart(shape), false);
+      assert.equal(shape.geometry.type, type);
+      assert.equal(geometryInfo(shape.geometry).parameters[key], 0.75);
+      changeGeometry(shape, type, { [key]: 0.8 });
+      assert.equal(shape.geometry.parameters[key], 0.8);
     }
   }
   assert.throws(() => context.createGeometry('unknown'), /不支持/);
@@ -71,11 +74,42 @@ test('added geometries are independently selectable mesh leaves across snapshots
 
 test('previous editor geometry wrappers expose only one selectable node', () => {
   const wrapper = new THREE.Group();
-  const mesh = context.createGeometry('sphere');
+  const mesh = context.createGeometry('SphereGeometry');
   wrapper.add(mesh);
   context.instances = [{ object3D: wrapper, modelFunctionName: 'createGeometrySphere' }];
   assert.equal(context.isSelectable(wrapper), true);
   assert.equal(context.isSelectable(mesh), false);
+});
+
+test('geometry edits preserve the pivot and leave shared geometry and invalid edits untouched', () => {
+  const { changeGeometry } = context.PureJS3DGroups;
+  const mesh = context.createGeometry('BoxGeometry');
+  const original = mesh.geometry;
+  setModelOrigin(mesh, new THREE.Vector3(1, 0, 0));
+  changeGeometry(mesh, 'BoxGeometry', { width: 4, widthSegments: 3 });
+  mesh.geometry.computeBoundingBox();
+  assert.equal(mesh.geometry.boundingBox.min.x, -3);
+  assert.equal(mesh.geometry.boundingBox.max.x, 1);
+  assert.equal(original.parameters.width, 1);
+  const updated = mesh.geometry;
+  assert.throws(() => changeGeometry(mesh, 'BoxGeometry', { widthSegments: 1.5 }), /无效/);
+  assert.equal(mesh.geometry, updated);
+  const [{ snapshot }] = context.serializeModelRoots([mesh], true);
+  const restored = new THREE.ObjectLoader().parse(snapshot);
+  restored.geometry.computeBoundingBox();
+  assert.equal(restored.geometry.boundingBox.min.x, -3);
+  changeGeometry(restored, 'BoxGeometry', { width: 6 });
+  restored.geometry.computeBoundingBox();
+  assert.equal(restored.geometry.boundingBox.min.x, -4);
+});
+
+test('model export reapplies only edited geometry fields when group parameters change', () => {
+  const instance = example();
+  context.PureJS3DGroups.changeGeometry(instance.object3D.children[0], 'BoxGeometry', { widthSegments: 4 });
+  vm.runInContext(context.generateModelJS(instance), context);
+  const body = context.Models.createExample({ size: 3 }).children[0];
+  assert.equal(body.geometry.parameters.width, 3);
+  assert.equal(body.geometry.parameters.widthSegments, 4);
 });
 
 test('parameter bindings lock only declared axes and old parameterized models stay read-only', () => {

@@ -1,7 +1,7 @@
 function installPureJS3DGroups(host) {
   if (host.PureJS3DGroups) {
     if (host.PureJS3DGroups.version !== 1) throw new Error('不兼容的模型组参数版本。');
-    if (host.PureJS3DGroups.applyTextures) return;
+    if (host.PureJS3DGroups.changeGeometry) return;
   }
 
   function readParams(group) {
@@ -270,6 +270,60 @@ function installPureJS3DGroups(host) {
     }
   }
 
+  const primitives = {
+    BoxGeometry: '长方体', SphereGeometry: '球体', CylinderGeometry: '圆柱体',
+    ConeGeometry: '圆锥体', CapsuleGeometry: '胶囊体', PlaneGeometry: '平面',
+    CircleGeometry: '圆形', RingGeometry: '圆环面', TorusGeometry: '圆环体',
+    TorusKnotGeometry: '圆环结', TetrahedronGeometry: '正四面体',
+    OctahedronGeometry: '正八面体', DodecahedronGeometry: '正十二面体',
+    IcosahedronGeometry: '正二十面体'
+  };
+
+  function geometryInfo(geometry) {
+    if (!geometry) return null;
+    const { type, parameters } = geometry.userData.pureJS3DGeometry ?? geometry;
+    if (!Object.hasOwn(primitives, type) || !parameters) return null;
+    return { type, parameters, edits: geometry.userData.pureJS3DGeometryEdits };
+  }
+
+  function geometryLimits(type, key) {
+    if (key === 'detail') return { min: 0, max: 32, step: 1 };
+    if (key === 'p' || key === 'q') return { min: 1, step: 1 };
+    if (!/segments$/i.test(key)) return key.endsWith('Start') ? {} : { min: 0 };
+    let min = 1;
+    if (['segments', 'radialSegments', 'thetaSegments'].includes(key) ||
+        (type === 'SphereGeometry' && key === 'widthSegments')) min = 3;
+    if (type === 'SphereGeometry' && key === 'heightSegments') min = 2;
+    return { min, max: 256, step: 1 };
+  }
+
+  function changeGeometry(object, type, edits) {
+    const old = object.geometry;
+    const info = geometryInfo(old);
+    if (!info || info.type !== type) throw new Error('基础几何体类型已改变，无法恢复参数。');
+    const parameters = { ...info.parameters, ...edits };
+    for (const [key, value] of Object.entries(parameters)) {
+      if (!Object.hasOwn(info.parameters, key)) throw new Error(`未知几何参数 ${key}。`);
+      if (key === 'openEnded') {
+        if (typeof value !== 'boolean') throw new Error('openEnded 必须是布尔值。');
+        continue;
+      }
+      const { min = -Infinity, max = Infinity, step } = geometryLimits(type, key);
+      if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value)) ||
+          (step && !Number.isSafeInteger(value)) || value < min || value > max ||
+          (value === 0 && ['width', 'height', 'depth', 'radius', 'outerRadius', 'tube'].includes(key))) {
+        throw new Error(`几何参数 ${key} 无效。`);
+      }
+    }
+    const origin = readOrigin(object);
+    const geometry = host.THREE[type].fromJSON(parameters);
+    if (origin.lengthSq()) geometry.translate(-origin.x, -origin.y, -origin.z);
+    geometry.name = old.name;
+    geometry.userData = { ...old.userData, pureJS3DGeometryEdits: { ...info.edits, ...edits } };
+    delete geometry.userData.pureJS3DGeometry;
+    object.geometry = geometry;
+  }
+
   function applyPartOverrides(root, entries, allowMissing = false) {
     const parts = new Map();
     if (entries.some((entry) => entry.id !== undefined)) {
@@ -290,8 +344,9 @@ function installPureJS3DGroups(host) {
       if (!object && entry.id !== undefined && allowMissing) continue;
       if (!object || object.type !== entry.type ||
           (entry.id === undefined && object.name !== entry.name)) {
-        throw new Error('部件的层级或类型发生变化，无法恢复动画或贴图。');
+        throw new Error('部件的层级或类型发生变化，无法恢复动画或贴图、几何参数。');
       }
+      if (entry.geometry) changeGeometry(object, entry.geometry.type, entry.geometry.edits);
       if (entry.animations !== undefined) {
         object.userData.pureJS3DAnimations = host.PureJS3DAnimations.validate(entry.animations);
       }
@@ -315,6 +370,7 @@ function installPureJS3DGroups(host) {
 
   host.PureJS3DGroups = {
     version: 1, readParams, update, apply, createGroup, createModel,
+    primitives, geometryInfo, geometryLimits, changeGeometry,
     readOrigin, setModelOrigin, applyPartTransformEdits, applyPartOverrides,
     applyPartAnimations: applyPartOverrides, textureOwner, baseMaterial, applyTextures, setTexture
   };

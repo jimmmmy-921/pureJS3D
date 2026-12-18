@@ -213,13 +213,6 @@
       <button id="group-selection" type="button" disabled>成组</button>
     </nav>
     <div id="geometry-menu" role="group" aria-label="添加几何体" hidden>
-      <button type="button" data-geometry="box">长方体</button>
-      <button type="button" data-geometry="sphere">球体</button>
-      <button type="button" data-geometry="tetrahedron">正多面体 · 正四面体</button>
-      <button type="button" data-geometry="cube">正多面体 · 正六面体</button>
-      <button type="button" data-geometry="octahedron">正多面体 · 正八面体</button>
-      <button type="button" data-geometry="dodecahedron">正多面体 · 正十二面体</button>
-      <button type="button" data-geometry="icosahedron">正多面体 · 正二十面体</button>
     </div>
     <p id="session-status" role="alert" hidden></p>
     <div class="workspace">
@@ -282,7 +275,16 @@
             </section>
             <button type="button" id="edit-origin">修改原点</button>
           </div>
-          <div id="parameter-fields" role="tabpanel" aria-labelledby="params-tab" tabindex="0" hidden></div>
+          <div id="parameter-fields" role="tabpanel" aria-labelledby="params-tab" tabindex="0" hidden>
+            <section class="transform-group" aria-labelledby="geometry-heading">
+              <h3 id="geometry-heading">基础参数</h3>
+              <div id="geometry-fields"></div>
+            </section>
+            <section class="transform-group" aria-labelledby="custom-heading">
+              <h3 id="custom-heading">自定义参数</h3>
+              <div id="custom-fields"></div>
+            </section>
+          </div>
           <div id="animation-fields" role="tabpanel" aria-labelledby="animation-tab" tabindex="0" hidden>
             <label><span>动画列表</span><select id="animation-list"></select></label>
             <label><span>播放方式</span><select id="animation-loop">
@@ -351,7 +353,8 @@
       const viewport = document.querySelector('#viewport');
       const parameterPanel = document.querySelector('#parameters');
       const parameterTitle = document.querySelector('#parameter-title');
-      const parameterFields = document.querySelector('#parameter-fields');
+      const geometryFields = document.querySelector('#geometry-fields');
+      const customFields = document.querySelector('#custom-fields');
       const partNotice = document.querySelector('#part-notice');
       const animationList = document.querySelector('#animation-list');
       const animationForm = document.querySelector('#animation-form');
@@ -424,7 +427,7 @@
         if (!window.PureJS3DAnimations || typeof installPureJS3DAnimations !== 'function') {
           throw new Error('缺少本地动画播放器，请确认 animation-runtime.js 文件存在。');
         }
-        if (!window.PureJS3DGroups?.applyTextures || typeof installPureJS3DGroups !== 'function') {
+        if (!window.PureJS3DGroups?.changeGeometry || typeof installPureJS3DGroups !== 'function') {
           throw new Error('缺少模型组参数运行时，请确认 group-runtime.js 文件存在。');
         }
         const { THREE, OrbitControls, TransformControls } = window.ThreeEditorVendor;
@@ -1271,20 +1274,20 @@
         window.addModel = addModel;
         window.addElement = addModel;
 
-        function createGeometry(kind) {
-          const geometries = {
-            box: ['长方体', () => new THREE.BoxGeometry(1.5, 1, 1)],
-            sphere: ['球体', () => new THREE.SphereGeometry(0.75, 32, 24)],
-            tetrahedron: ['正四面体', () => new THREE.TetrahedronGeometry(0.9)],
-            cube: ['正六面体', () => new THREE.BoxGeometry(1, 1, 1)],
-            octahedron: ['正八面体', () => new THREE.OctahedronGeometry(0.9)],
-            dodecahedron: ['正十二面体', () => new THREE.DodecahedronGeometry(0.9)],
-            icosahedron: ['正二十面体', () => new THREE.IcosahedronGeometry(0.9)]
-          };
-          if (!Object.hasOwn(geometries, kind)) throw new Error('不支持的几何体类型。');
-          const [name, build] = geometries[kind];
-          const shape = new THREE.Mesh(build(), new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.6 }));
-          shape.name = name;
+        for (const [type, name] of Object.entries(window.PureJS3DGroups.primitives)) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.dataset.geometry = type;
+          button.textContent = `${name} · ${type}`;
+          geometryMenu.append(button);
+        }
+
+        function createGeometry(type) {
+          const { primitives } = window.PureJS3DGroups;
+          if (!Object.hasOwn(primitives, type)) throw new Error('不支持的几何体类型。');
+          const shape = new THREE.Mesh(new THREE[type](), new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.6 }));
+          shape.geometry.userData.pureJS3DGeometryEdits = {};
+          shape.name = primitives[type];
           shape.userData.pureJS3DShape = 1;
           return shape;
         }
@@ -1501,11 +1504,20 @@
               if (!geometry.isBufferGeometry) {
                 throw new Error(`${root.name} 包含不支持的几何体。`);
               }
-              const copy = geometry.isInstancedBufferGeometry
-                ? new THREE.InstancedBufferGeometry().copy(geometry)
-                : new THREE.BufferGeometry().copy(geometry);
-              copy.uuid = geometry.uuid;
-              geometries.set(geometry.uuid, copy.toJSON());
+              const info = window.PureJS3DGroups.geometryInfo(geometry);
+              // Native constructors omit vertex changes such as a shifted pivot.
+              if (info?.edits && geometry.parameters && geometry.attributes.position.version === 0) {
+                geometries.set(geometry.uuid, geometry.toJSON());
+              } else {
+                const copy = geometry.isInstancedBufferGeometry
+                  ? new THREE.InstancedBufferGeometry().copy(geometry)
+                  : new THREE.BufferGeometry().copy(geometry);
+                copy.uuid = geometry.uuid;
+                if (info) copy.userData = { ...geometry.userData, pureJS3DGeometry: {
+                  type: info.type, parameters: info.parameters
+                } };
+                geometries.set(geometry.uuid, copy.toJSON());
+              }
               if (geometry.drawRange.start !== 0 || geometry.drawRange.count !== Infinity) {
                 if (!Number.isFinite(geometry.drawRange.start) ||
                     (geometry.drawRange.count !== Infinity && !Number.isFinite(geometry.drawRange.count))) {
@@ -1543,7 +1555,7 @@
             return `  (${installPureJS3DAnimations.toString()})(window);\n  (${installPureJS3DGroups.toString()})(window);\n`;
           }
           if (version !== 'standard') throw new Error('导出版本无效。');
-          return `  if (!window.PureJS3DGroups?.applyTextures || !window.PureJS3DAnimations?.parametricVersion) {\n` +
+          return `  if (!window.PureJS3DGroups?.changeGeometry || !window.PureJS3DAnimations?.parametricVersion) {\n` +
             `    throw new Error('标准版模型需要先加载配套的 animation-runtime.js 和 group-runtime.js。');\n  }\n`;
         }
 
@@ -1631,13 +1643,17 @@
           const entries = [];
           const visit = (object, path) => {
             const { pureJS3DAnimations: animations, pureJS3DTexture: texture } = object.userData;
-            if (path.length && (animations !== undefined || texture !== undefined)) {
+            const info = window.PureJS3DGroups.geometryInfo(object.geometry);
+            const geometry = info?.edits && Object.keys(info.edits).length
+              ? { type: info.type, edits: info.edits } : undefined;
+            if (path.length && (animations !== undefined || texture !== undefined || geometry)) {
               const id = object.userData.pureJS3DPartId;
               if (id !== undefined && (typeof id !== 'string' || !id)) {
                 throw new Error('部件标识必须是非空字符串。');
               }
               entries.push({
                 path, id, type: object.type, name: object.name,
+                geometry,
                 texture, animations: animations === undefined ? undefined : window.PureJS3DAnimations.validate(animations)
               });
             }
@@ -2248,7 +2264,8 @@
         function showParameters(instance) {
           updateParameterVisibility();
           showTexture();
-          parameterFields.replaceChildren();
+          geometryFields.replaceChildren();
+          customFields.replaceChildren();
           showAnimations();
           const part = isModelPart(selectedObject);
           let hasExpressions = false;
@@ -2285,19 +2302,43 @@
             partNotice.textContent = bindings.reason || (selectedObject.userData.pureJS3DShape === 1
               ? '参数关联的变换不可编辑；其他变换在参数变化时保留。'
               : '参数关联的变换不可编辑；重建时仅保留有稳定标识的部件的非关联变换。');
-            const message = document.createElement('p');
-            message.textContent = `此${type}没有独立参数；变换可在基础信息中修改。`;
-            parameterFields.append(message);
-            return;
+          }
+          const mesh = isLegacyGeometry(selectedObject) ? selectedObject.children[0] : selectedObject;
+          const geometry = mesh.isMesh && window.PureJS3DGroups.geometryInfo(mesh.geometry);
+          if (geometry) {
+            const labels = {
+              width: '宽度', height: '高度', depth: '深度', length: '长度', radius: '半径',
+              radiusTop: '顶部半径', radiusBottom: '底部半径', innerRadius: '内半径', outerRadius: '外半径',
+              widthSegments: '宽度分段', heightSegments: '高度分段', depthSegments: '深度分段',
+              radialSegments: '径向分段', capSegments: '端盖分段', tubularSegments: '管身分段',
+              thetaSegments: '圆周分段', phiSegments: '环宽分段', segments: '分段数',
+              openEnded: '两端开放', tube: '管道半径', arc: '弧度', detail: '细分级别',
+              phiStart: '水平起始角（弧度）', phiLength: '水平角范围（弧度）',
+              thetaStart: '起始角（弧度）', thetaLength: '角度范围（弧度）',
+              p: '绕轴圈数', q: '绕管圈数'
+            };
+            const heading = document.createElement('p');
+            heading.textContent = geometry.type;
+            geometryFields.append(heading);
+            const entries = Object.entries(geometry.parameters).map(([key, value]) => [key, {
+              label: `${labels[key]} · ${key}`, value,
+              type: typeof value === 'boolean' ? 'checkbox' : 'number',
+              ...window.PureJS3DGroups.geometryLimits(geometry.type, key)
+            }]);
+            renderParameterFields(geometryFields, entries, { mesh, geometry, bindings });
+          } else {
+            geometryFields.textContent = mesh.isMesh ? '此几何体没有可编辑的基础参数。' : '组没有基础几何参数。';
           }
           const groupParameters = group ? selectedObject.userData.pureJS3DParameters : null;
           const entries = Object.entries(instance?.schema || groupParameters?.params || {});
-          if (entries.length === 0) {
-            const empty = document.createElement('p');
-            empty.textContent = `此${type}没有可编辑参数。`;
-            parameterFields.append(empty);
-            return;
+          if (entries.length) {
+            renderParameterFields(customFields, entries, { instance });
+          } else {
+            customFields.textContent = `此${type}未在 JS 中定义自定义参数。`;
           }
+        }
+
+        function renderParameterFields(container, entries, { mesh, geometry, bindings, instance }) {
           for (const [key, descriptor] of entries) {
             const label = document.createElement('label');
             const title = document.createElement('span');
@@ -2305,21 +2346,38 @@
             const input = document.createElement('input');
             input.type = descriptor.type;
             input.name = key;
-            input.value = instance ? instance.params[key] : descriptor.value;
+            const currentValue = () => geometry ? mesh.geometry.parameters?.[key] ?? descriptor.value
+              : instance ? instance.params[key] : descriptor.value;
+            const resetInput = () => {
+              if (input.type === 'checkbox') input.checked = currentValue();
+              else input.value = currentValue();
+            };
+            resetInput();
+            if (geometry && bindings?.locked?.has(`geometry.${key}`)) {
+              input.disabled = true;
+              input.title = '此几何参数由组参数控制。';
+              title.textContent += '（组参数控制）';
+            }
             if (descriptor.type === 'number') {
+              if (geometry) input.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') input.blur();
+              });
               input.step = descriptor.step === undefined ? 'any' : String(descriptor.step);
               if (descriptor.min !== undefined) input.min = String(descriptor.min);
               if (descriptor.max !== undefined) input.max = String(descriptor.max);
             }
             input.addEventListener('change', () => {
               try {
-                const value = descriptor.type === 'number' ? input.valueAsNumber : input.value;
+                const value = descriptor.type === 'number' ? input.valueAsNumber
+                  : descriptor.type === 'checkbox' ? input.checked : input.value;
                 if (!input.validity.valid || (descriptor.type === 'number' && !Number.isFinite(value))) {
                   throw new Error(`${descriptor.label || key} 的值无效。`);
                 }
-                if (Object.is(instance ? instance.params[key] : descriptor.value, value)) return;
+                if (Object.is(currentValue(), value)) return;
                 const before = captureHistory();
-                if (instance) {
+                if (geometry) {
+                  window.PureJS3DGroups.changeGeometry(mesh, geometry.type, { [key]: value });
+                } else if (instance) {
                   rebuildInstance(instance, { ...instance.params, [key]: value });
                 } else {
                   const root = modelRoots.find((candidate) => containsObject(candidate, selectedObject));
@@ -2329,13 +2387,13 @@
                 }
                 recordHistory(before);
               } catch (error) {
-                input.value = instance ? instance.params[key] : descriptor.value;
+                resetInput();
                 console.error('更新参数失败：', error);
                 window.alert(`更新参数失败：${error instanceof Error ? error.message : String(error)}`);
               }
             });
             label.append(title, input);
-            parameterFields.append(label);
+            container.append(label);
           }
         }
 
