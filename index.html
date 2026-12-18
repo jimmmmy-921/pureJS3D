@@ -427,7 +427,7 @@
         if (!window.PureJS3DAnimations || typeof installPureJS3DAnimations !== 'function') {
           throw new Error('缺少本地动画播放器，请确认 animation-runtime.js 文件存在。');
         }
-        if (!window.PureJS3DGroups?.hasTransformExpressions || typeof installPureJS3DGroups !== 'function') {
+        if (window.PureJS3DGroups?.boxFaceVersion !== 2 || typeof installPureJS3DGroups !== 'function') {
           throw new Error('缺少模型组参数运行时，请确认 group-runtime.js 文件存在。');
         }
         const { THREE, OrbitControls, TransformControls } = window.ThreeEditorVendor;
@@ -726,6 +726,7 @@
             nodes.push({
               object, children: [...object.children], geometry: object.geometry, material: object.material, texture: object.userData.pureJS3DTexture,
               faceTextures: object.userData.pureJS3DBoxFaceTextures?.slice(),
+              faceSingleMaterial: object.userData.pureJS3DBoxFaceSingleMaterial,
               position: (baseline?.position ?? object.position).clone(),
               quaternion: (baseline?.quaternion ?? object.quaternion).clone(),
               scale: (baseline?.scale ?? object.scale).clone(),
@@ -761,6 +762,8 @@
             else object.userData.pureJS3DTexture = state.texture;
             if (state.faceTextures === undefined) delete object.userData.pureJS3DBoxFaceTextures;
             else object.userData.pureJS3DBoxFaceTextures = state.faceTextures.slice();
+            if (state.faceSingleMaterial === undefined) delete object.userData.pureJS3DBoxFaceSingleMaterial;
+            else object.userData.pureJS3DBoxFaceSingleMaterial = state.faceSingleMaterial;
             if (state.animations === undefined) delete object.userData.pureJS3DAnimations;
             else object.userData.pureJS3DAnimations = window.PureJS3DAnimations.validate(state.animations);
             if (state.origin === undefined) delete object.userData.pureJS3DOrigin;
@@ -1402,7 +1405,7 @@
             return `  (${installPureJS3DAnimations.toString()})(window);\n  (${installPureJS3DGroups.toString()})(window);\n`;
           }
           if (version !== 'standard') throw new Error('导出版本无效。');
-          return `  if (!window.PureJS3DGroups?.setBoxFaceTexture || !window.PureJS3DAnimations?.parametricVersion) {\n` +
+          return `  if (window.PureJS3DGroups?.boxFaceVersion !== 2 || !window.PureJS3DAnimations?.parametricVersion) {\n` +
             `    throw new Error('标准版模型需要先加载配套的 animation-runtime.js 和 group-runtime.js。');\n  }\n`;
         }
 
@@ -1829,8 +1832,7 @@
         let textureFace = null;
 
         function canEditBoxFaces(object) {
-          return Boolean(object?.isMesh && object.parent === scene &&
-            object.userData.pureJS3DStandaloneBox === 1 &&
+          return Boolean(object?.isMesh &&
             window.PureJS3DGroups.geometryInfo(object.geometry)?.type === 'BoxGeometry');
         }
 

@@ -12,6 +12,14 @@ host.THREE = host.ThreeEditorVendor.THREE;
 vm.runInContext(fs.readFileSync(path.join(root, 'group-runtime.js'), 'utf8'), host);
 const { THREE, PureJS3DGroups: groups } = host;
 
+test('runtime upgrades a previous standalone-only Box face implementation', () => {
+  const legacy = { version: 2, setBoxFaceTexture() {} };
+  const target = { THREE, PureJS3DGroups: legacy };
+  host.installPureJS3DGroups(target);
+  assert.notEqual(target.PureJS3DGroups, legacy);
+  assert.equal(target.PureJS3DGroups.boxFaceVersion, 2);
+});
+
 function fixture() {
   const outer = new THREE.Group();
   outer.userData.pureJS3DParameters = { id: 'outer', params: { width: { type: 'number', value: 2, min: 0 } } };

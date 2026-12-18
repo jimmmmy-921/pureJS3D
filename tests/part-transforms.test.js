@@ -31,7 +31,7 @@ function loadFunction(name) {
 for (const name of [
   'exportRuntime', 'generateModelJS', 'serializeModelRoots', 'addModel', 'validateModel', 'loadModelRegistry',
   'createGeometry', 'isModelGroup', 'isModelPart', 'isSelectable',
-  'previewMaterial', 'withPreviewMaterials'
+  'previewMaterial', 'withPreviewMaterials', 'canEditBoxFaces'
 ]) loadFunction(name);
 
 test('editor preview renders and picks back faces without changing source materials', () => {
@@ -369,6 +369,84 @@ test('standalone Box face textures override and restore individual inherited fac
   assert.equal(box.material.map.image.src, inherited);
   setTexture(group, null);
   assert.equal(box.material, base);
+});
+
+test('sparse Box face texture data is rejected', () => {
+  const box = context.createGeometry('BoxGeometry');
+  box.userData.pureJS3DBoxFaceTextures = Array(6);
+  assert.throws(() => context.PureJS3DGroups.applyTextures(box), /六面贴图数据无效/);
+});
+
+test('model group Box faces survive parameter changes, session restore and both exports', (t) => {
+  t.mock.method(THREE.TextureLoader.prototype, 'load', url => new THREE.Texture({ src: url }));
+  const { setTexture, setBoxFaceTexture, createModel, update } = context.PureJS3DGroups;
+  vm.runInContext(fs.readFileSync(path.join(root, 'models/parameter-groups.js'), 'utf8'), context);
+  const group = context.Models.createParameterGroups();
+  const box = group.children[0];
+  const inherited = 'data:image/png;base64,AAAA';
+  const face = 'data:image/png;base64,BBBB';
+  assert.equal(box.userData.pureJS3DStandaloneBox, undefined);
+  assert.equal(context.canEditBoxFaces(box), true);
+  assert.equal(context.canEditBoxFaces(group.children[1].children[0]), false);
+  setTexture(group, inherited);
+  setBoxFaceTexture(box, 0, face);
+  update(group, group, { size: 2 });
+  assert.equal(box.geometry.parameters.width, 2);
+  assert.equal(box.material[0].map.image.src, face);
+  assert.equal(box.material[1].map.image.src, inherited);
+  const [snapshot] = context.serializeModelRoots([group], true);
+  const restoredGroups = [createModel(snapshot)];
+  for (const version of ['standard', 'standalone']) {
+    vm.runInContext(context.generateModelJS(group, version), context);
+    restoredGroups.push(context.Models.createModelGroup());
+  }
+  for (const restored of restoredGroups) {
+    const restoredBox = restored.children[0];
+    assert.equal(restoredBox.material[0].map.image.src, face);
+    assert.equal(restoredBox.material[1].map.image.src, inherited);
+    setBoxFaceTexture(restoredBox, 0, null);
+    assert.equal(Array.isArray(restoredBox.material), false);
+    assert.equal(restoredBox.material.map.image.src, inherited);
+  }
+});
+
+test('group Box with six original materials preserves each material after removing face textures', (t) => {
+  t.mock.method(THREE.TextureLoader.prototype, 'load', url => new THREE.Texture({ src: url }));
+  const { setTexture, setBoxFaceTexture, createModel } = context.PureJS3DGroups;
+  const materials = Array.from({ length: 6 }, (_, index) =>
+    new THREE.MeshStandardMaterial({ color: index + 1 }));
+  const box = new THREE.Mesh(new THREE.BoxGeometry(), materials);
+  box.userData.pureJS3DShape = 1;
+  const group = new THREE.Group();
+  group.userData.pureJS3DGroup = 1;
+  group.add(box);
+  setTexture(group, 'data:image/png;base64,AAAA');
+  setBoxFaceTexture(box, 4, 'data:image/png;base64,BBBB');
+  const [snapshot] = context.serializeModelRoots([group], true);
+  const restored = createModel(snapshot).children[0];
+  setBoxFaceTexture(restored, 4, null);
+  assert.equal(restored.material.length, 6);
+  assert.deepEqual(Array.from(restored.material, material => baseMaterial(material).color.getHex()),
+    [1, 2, 3, 4, 5, 6]);
+  setBoxFaceTexture(box, 4, null);
+  assert.equal(box.material.length, 6);
+  assert.deepEqual(Array.from(box.material, baseMaterial), materials);
+  setTexture(group, null);
+  assert.deepEqual(Array.from(box.material), materials);
+});
+
+test('all six Box faces can have independent textures while the whole-box texture changes', (t) => {
+  t.mock.method(THREE.TextureLoader.prototype, 'load', url => new THREE.Texture({ src: url }));
+  const { setTexture, setBoxFaceTexture } = context.PureJS3DGroups;
+  const box = context.createGeometry('BoxGeometry');
+  const faces = ['AAAA', 'BBBB', 'CCCC', 'DDDD', 'EEEE', 'FFFF']
+    .map(value => `data:image/png;base64,${value}`);
+  faces.forEach((url, index) => setBoxFaceTexture(box, index, url));
+  setTexture(box, 'data:image/png;base64,GGGG');
+  assert.deepEqual(Array.from(box.material, material => material.map.image.src), faces);
+  setBoxFaceTexture(box, 2, null);
+  assert.equal(box.material[2].map.image.src, 'data:image/png;base64,GGGG');
+  assert.equal(box.material[3].map.image.src, faces[3]);
 });
 
 for (const version of ['standard', 'standalone']) {

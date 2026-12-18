@@ -1,7 +1,7 @@
 function installPureJS3DGroups(host) {
   if (host.PureJS3DGroups) {
     if (host.PureJS3DGroups.version !== 2) throw new Error('不兼容的模型声明版本。');
-    if (host.PureJS3DGroups.setBoxFaceTexture) return;
+    if (host.PureJS3DGroups.boxFaceVersion === 2) return;
   }
 
   function readParams(group) {
@@ -152,9 +152,8 @@ function installPureJS3DGroups(host) {
       }
       if (object.isMesh) {
         const faces = object.userData.pureJS3DBoxFaceTextures;
-        if (faces !== undefined && (object.userData.pureJS3DStandaloneBox !== 1 ||
-            geometryInfo(object.geometry)?.type !== 'BoxGeometry' || !Array.isArray(faces) ||
-            faces.length !== 6 || faces.some(face => face !== null && (typeof face !== 'string' ||
+        if (faces !== undefined && (geometryInfo(object.geometry)?.type !== 'BoxGeometry' || !Array.isArray(faces) ||
+            faces.length !== 6 || Array.from(faces).some(face => face !== null && (typeof face !== 'string' ||
               !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(face))))) {
           throw new Error('长方体六面贴图数据无效。');
         }
@@ -183,10 +182,13 @@ function installPureJS3DGroups(host) {
           if (materials.length !== 6) throw new Error('长方体材质必须对应六个面。');
           const material = materials.map((item, index) => prepare(item, faces[index]));
           if (!Array.isArray(object.material) || material.some((item, i) => item !== object.material[i])) {
-            changes.push({ object, material });
+            changes.push({ object, material, singleBoxMaterial: !Array.isArray(object.material) });
           }
-        } else if (object.userData.pureJS3DStandaloneBox === 1 && Array.isArray(object.material)) {
-          changes.push({ object, material: prepare(object.material[0]) });
+        } else if (Array.isArray(object.material) && object.material.length &&
+            (object.userData.pureJS3DBoxFaceSingleMaterial === true ||
+              (object.userData.pureJS3DStandaloneBox === 1 &&
+                object.material.every(item => baseMaterial(item) === baseMaterial(object.material[0]))))) {
+          changes.push({ object, material: prepare(object.material[0]), clearSingleBoxMaterial: true });
         } else if (Array.isArray(object.material)) {
           const material = object.material.map(item => prepare(item));
           if (material.some((item, i) => item !== object.material[i])) changes.push({ object, material });
@@ -198,7 +200,11 @@ function installPureJS3DGroups(host) {
       for (const child of object.children) visit(child, url);
     }
     visit(root, inherited);
-    for (const { object, material } of changes) object.material = material;
+    for (const { object, material, singleBoxMaterial, clearSingleBoxMaterial } of changes) {
+      object.material = material;
+      if (singleBoxMaterial) object.userData.pureJS3DBoxFaceSingleMaterial = true;
+      if (clearSingleBoxMaterial) delete object.userData.pureJS3DBoxFaceSingleMaterial;
+    }
   }
 
   function setTexture(root, url, inherited) {
@@ -215,8 +221,7 @@ function installPureJS3DGroups(host) {
   }
 
   function setBoxFaceTexture(object, index, url) {
-    if (!object?.isMesh || object.userData.pureJS3DStandaloneBox !== 1 ||
-        geometryInfo(object.geometry)?.type !== 'BoxGeometry' || !Number.isInteger(index) ||
+    if (!object?.isMesh || geometryInfo(object.geometry)?.type !== 'BoxGeometry' || !Number.isInteger(index) ||
         index < 0 || index >= 6 || (url !== null && typeof url !== 'string')) {
       throw new Error('长方体面贴图参数无效。');
     }
@@ -363,7 +368,7 @@ function installPureJS3DGroups(host) {
   }
 
   host.PureJS3DGroups = {
-    version: 2, readParams, update, apply, createModel, hasTransformExpressions,
+    version: 2, boxFaceVersion: 2, readParams, update, apply, createModel, hasTransformExpressions,
     primitives, geometryInfo, geometryLimits, changeGeometry,
     readOrigin, setModelOrigin, textureOwner, baseMaterial, applyTextures, setTexture, setBoxFaceTexture
   };

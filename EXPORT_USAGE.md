@@ -88,7 +88,7 @@ viewer/
 </html>
 ```
 
-`createModelGroup()` 每次返回一个新的模型组（`THREE.Group`），其中包含组内各模型的相对位置、旋转、缩放、当前外观和编辑器需要的参数信息。它**不是 `THREE.Scene`**，也不包含编辑器的相机、背景、灯光、网格或变换手柄；这些由目标系统自行创建。模型组文件依赖 `window.THREE.ObjectLoader`，目标系统必须提供与导出数据兼容的 Three.js。
+`createModelGroup()` 每次返回一个新的 `THREE.Group` 或 `THREE.Mesh`，保留后代的局部变换、当前外观和编辑器需要的参数信息。导出根自身的位置、旋转和缩放由目标系统重新设置。它**不是 `THREE.Scene`**，也不包含编辑器的相机、背景、灯光、网格或变换手柄；这些由目标系统自行创建。模型文件依赖 `window.THREE.ObjectLoader`，目标系统必须提供与导出数据兼容的 Three.js。
 
 导出脚本开头的 `model` 包含 `object`、嵌套 `children` 和资源表。组参数、表达式及动画位于对应节点的 `userData`。重新载入编辑器即可继续编辑。不支持旧模板或旧模型组文件。
 
@@ -108,6 +108,8 @@ scene.add(contents);
 ```
 
 已创建的对象可调用 `window.PureJS3DGroups.setTexture(node, texture)`，传 `null` 恢复继承。使用 PNG、JPEG 或 WebP，图片异步解码，需在加载完成后继续渲染。贴图使用现有 UV，材质颜色不再给图片染色，灯光和其他材质效果仍生效。
+
+长方体（包括组内长方体）的逐面贴图也嵌入导出文件，面顺序为 +X、-X、+Y、-Y、+Z、-Z。可对导出的长方体调用 `window.PureJS3DGroups.setBoxFaceTexture(box, index, texture)` 替换某一面；`index` 为 0–5，传 `null` 恢复该面的整体或继承贴图。调用 `setTexture` 替换整体贴图时，逐面贴图仍优先。
 
 ## 3. 使用示例和组参数
 

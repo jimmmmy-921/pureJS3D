@@ -71,6 +71,8 @@
 
 组或 Mesh 可在 `userData.pureJS3DTexture` 声明 PNG、JPEG 或 WebP 的完整 Base64 数据 URL。子级优先使用自己的贴图，否则继承最近祖先的贴图；已有原始颜色贴图的材质不被祖先覆盖。需要 UV 和支持 `map`、`color` 的材质。调用时可用 `{ texture: url }` 替换根贴图，`{ texture: null }` 清除根贴图。单独导出子节点会固化继承的贴图。
 
+长方体的逐面贴图保存在 `pureJS3DBoxFaceTextures` 六项数组中，顺序为 +X、-X、+Y、-Y、+Z、-Z，未设置的面为 `null`。单面贴图优先于本级或继承的整体贴图。每张图片都以 Base64 数据 URL 序列化；组内长方体也可编辑。材质需为单个材质或六项材质数组，且贴图目标需有 UV 并支持颜色贴图。运行时使用 `pureJS3DBoxFaceSingleMaterial` 标识原本使用单材质的长方体，以便移除所有逐面贴图后恢复原材质形式。
+
 ### 刚体动画
 
 模型、模型组或内部部件的 `userData.pureJS3DAnimations` 是可选的动画数组；缺省表示无动画。每个动画名称在该对象内唯一：

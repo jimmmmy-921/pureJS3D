@@ -17,7 +17,7 @@ Use this skill for maintenance, bug fixes, small features, and documentation upd
 ## Workflow
 
 1. Inspect `git status` and the relevant source and documentation before editing. Preserve existing user changes; do not overwrite or reformat unrelated work.
-2. Follow existing project patterns and make the smallest change that addresses the request. This project runs as a static page and currently has no package manifest or automated test command; do not introduce a build setup for routine maintenance.
+2. Follow existing project patterns and make the smallest change that addresses the request. This project runs as a static page; use relevant tests under `tests/` with `node --test` without introducing a build setup.
 3. Keep directly related documentation consistent. For model-script changes, consult `MODEL_FORMAT.md` and the examples under `models/`; for usage changes, update `README.md`.
 4. Validate the requested behavior with the narrowest practical check. For browser behavior, inspect the affected logic and, when available, test in a browser. State clearly when a behavior could not be exercised.
 5. Add a dated entry to `MAINTENANCE_LOG.md` for meaningful changes. Summarize what changed, why, and how it was checked; distinguish changes made in the current task from pre-existing workspace changes. Do not log routine reads, unchanged files, or speculative claims.
@@ -36,4 +36,4 @@ Use this skill for maintenance, bug fixes, small features, and documentation upd
 
 - `index.html` loads its local Three.js bundle from `vendor/three-orbit-controls.min.js`. Preserve this relative path and the offline `file://` usage unless the user requests a change.
 - Model files are ordinary JavaScript executed with page permissions, not sandboxed. Never describe untrusted model scripts as safe to run.
-- Preserve `window.Elements` when adding model factories, return a fresh unmounted `THREE.Group`, and keep model parameter definitions consistent with `MODEL_FORMAT.md`.
+- Preserve `window.Models` and use `window.PureJS3DGroups.createModel` to return a fresh unmounted Group or Mesh. Keep `MODEL_FORMAT.md`, `EXPORT_USAGE.md` and the [model skill](../purejs3d-models/SKILL.md) consistent when changing the model contract.
